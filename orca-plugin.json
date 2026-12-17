@@ -1,0 +1,118 @@
+{
+  "manifestVersion": 2,
+  "id": "skill-ops",
+  "name": "Skill Ops",
+  "version": "0.1.0",
+  "description": "Browse and change the settings, instructions, skills, MCP servers, plugins and bots of Claude Code, Codex, AGY, DeepSeek Harness and Orca in one sidebar panel.",
+  "author": {
+    "name": "artyom-kouznetsov",
+    "url": "https://github.com/artyom-kouznetsov"
+  },
+  "repository": "https://github.com/artyom-kouznetsov/skill-ops",
+  "license": "MIT",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Three Skill Ops views: Codex tab with skill switches and project skills, Shared skill with per-provider toggles, and DeepSeek tab with visibility settings."
+  },
+  "engines": {
+    "orca": ">=1.4.308"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "hub",
+        "title": "Skill Ops",
+        "icon": "layers",
+        "entry": "src/panel/index.html",
+        "ui": "html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "skill-ops.refresh",
+        "title": "Skill Ops: Refresh",
+        "when": "global"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "showClaude",
+        "title": "Show Claude",
+        "description": "Show the Claude tab.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "showCodex",
+        "title": "Show Codex",
+        "description": "Show the Codex tab.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "showAgy",
+        "title": "Show AGY",
+        "description": "Show the AGY tab.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "showDsh",
+        "title": "Show DeepSeek",
+        "description": "Show the DeepSeek tab.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "showShared",
+        "title": "Show Shared",
+        "description": "Show the Shared tab.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "showOrcaBots",
+        "title": "Show bots",
+        "description": "Show the Bots tab.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "homeOverride",
+        "title": "Home folder",
+        "description": "Leave empty to use your user folder.",
+        "type": "string",
+        "default": "",
+        "placeholder": "C:\\Users\\YourName"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    }
+  ]
+}

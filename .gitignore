@@ -1,0 +1,3 @@
+# Dependencies and local Orca artifacts
+node_modules/
+.orca/

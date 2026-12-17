@@ -1,0 +1,698 @@
+import type {
+  AgentModel,
+  CliId,
+  CliSettings,
+  FilePreviewResult,
+  HubSnapshot,
+  JsonValue,
+  ProviderVisibility,
+  ScopeId,
+  SettingField
+} from '../protocol.ts'
+import { el, hasDrafts, icon, textWithSecrets, trackDraft, type IconName } from './dom.ts'
+import { renderMarkdown } from './markdown.ts'
+import { askFirst, drawGroups, drawRow, note, section, type Actions } from './rows.ts'
+import { drawSetting } from './setting-page.ts'
+import { idOf, searchSettings, settingsGroups, settingsInGroup } from './settings-model.ts'
+import {
+  PROVIDER_NAMES,
+  SCOPE_LABELS,
+  botGroups,
+  builtInGroups,
+  extensionGroups,
+  formatSize,
+  isScopeVisible,
+  memoryFacts,
+  nodeRows,
+  scopeGroups,
+  searchGroups,
+  skillGroups,
+  visibleScopes,
+  type Change,
+  type Group,
+  type Page
+} from './view-model.ts'
+
+const header = document.getElementById('header') as HTMLElement
+const main = document.getElementById('main') as HTMLElement
+const toast = document.getElementById('toast') as HTMLElement
+
+const CLIS: CliId[] = ['claude', 'codex', 'agy']
+
+let snapshot: HubSnapshot | null = null
+/** Settings already read; emptied by a refresh. */
+const settings = new Map<CliId, CliSettings>()
+const suggestions = new Map<string, Promise<string[]>>()
+const botModels = new Map<string, Promise<AgentModel[]>>()
+let scope: ScopeId = 'claude'
+/** null while the search box is closed. */
+let query: string | null = null
+let showVisibility = false
+/** Pages opened from the tab, innermost last, with the scroll position of the page before each. */
+let trail: { page: Page; cameFrom: number }[] = []
+let showSource = false
+/** When the person was last asked about leaving text that is not saved. */
+let askedToLeave = 0
+/** Rises with each draw, so an answer for a page the person has left is dropped. */
+let drawId = 0
+
+const actions: Actions = { open, apply }
+const openLink = (url: string) => void orca.shell?.openExternal(url)
+/** Every change names the home folder it was made for, so none can land in another one. */
+const home = () => snapshot?.homeDir ?? ''
+
+function copySecret(from: { path: string } | { cli: CliId; id: string }, tag: string): void {
+  orca.plugin.request('hub.copySecret', { home: home(), tag, ...from }).then(
+    () => say('Copied'),
+    (error: unknown) => say(message(error), true)
+  )
+}
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+let toastTimer = 0
+function say(text: string, isError = false): void {
+  toast.textContent = text
+  toast.className = isError ? 'show error' : 'show'
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => (toast.className = ''), isError ? 6000 : 1200) as unknown as number
+}
+
+// Drawing
+
+function iconButton(name: IconName, label: string, onclick: () => void): HTMLButtonElement {
+  const attrs = { 'aria-label': label }
+  return el('button', { className: 'icon-button', title: label, onclick, attrs }, icon(name))
+}
+
+function show(groups: Group[], emptyText: string): void {
+  main.replaceChildren(...drawGroups(groups, emptyText, actions))
+}
+
+const VISIBILITY_SCOPES: ScopeId[] = ['claude', 'codex', 'agy', 'dsh', 'shared', 'bots']
+
+async function applyVisibilityUpdate(updates: Partial<ProviderVisibility>): Promise<void> {
+  try {
+    const next = await orca.plugin.request('hub.setVisibility', updates)
+    update(next)
+  } catch (error) {
+    say(message(error), true)
+    await redraw()
+  }
+}
+
+function drawVisibilityPanel(snap: HubSnapshot): HTMLElement {
+  const rows = VISIBILITY_SCOPES.map((id) => {
+    const visible = isScopeVisible(snap, id)
+    const checkbox = el('input', {
+      className: 'visibility-checkbox',
+      type: 'checkbox',
+      checked: visible,
+      attrs: { 'aria-label': `Show ${PROVIDER_NAMES[id]}` }
+    })
+    checkbox.addEventListener('change', () => {
+      checkbox.disabled = true
+      void applyVisibilityUpdate({ [id]: checkbox.checked })
+    })
+    return el(
+      'label',
+      { className: 'row visibility-row' },
+      el('span', { className: 'row-title' }, PROVIDER_NAMES[id]),
+      checkbox
+    )
+  })
+
+  const restore = el(
+    'button',
+    {
+      className: 'visibility-btn',
+      onclick: () =>
+        void applyVisibilityUpdate({
+          claude: true,
+          codex: true,
+          agy: true,
+          dsh: true,
+          shared: true,
+          bots: true
+        })
+    },
+    'Restore defaults'
+  )
+  const done = el(
+    'button',
+    {
+      className: 'visibility-btn primary',
+      onclick: () => {
+        showVisibility = false
+        void draw()
+      }
+    },
+    'Done'
+  )
+
+  return el(
+    'div',
+    { className: 'visibility-panel', attrs: { role: 'region', 'aria-label': 'Provider visibility settings' } },
+    section('Visible providers', ...rows),
+    el(
+      'div',
+      { className: 'visibility-footer' },
+      el('span', { className: 'visibility-note' }, 'Hiding tabs is UI-only and never changes provider configs or sessions.'),
+      el('div', { className: 'visibility-actions' }, restore, done)
+    )
+  )
+}
+
+function drawTabs(snap: HubSnapshot): void {
+  const scopes = visibleScopes(snap)
+  const tabs = scopes.map((id) => {
+    const selected = id === scope
+    const attrs = { role: 'tab', 'aria-selected': String(selected) }
+    const onclick = () => selectScope(id)
+    return el('button', { className: 'tab', tabIndex: selected ? 0 : -1, onclick, attrs }, SCOPE_LABELS[id])
+  })
+  const list = el(
+    'div',
+    { className: 'tabs', attrs: { role: 'tablist' } },
+    ...(tabs.length > 0 ? tabs : [el('span', { className: 'tabs-empty' }, 'No visible providers')])
+  )
+  list.addEventListener('keydown', (event) => {
+    if (scopes.length === 0) return
+    const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0
+    if (step === 0) return
+    event.preventDefault()
+    selectScope(scopes[(scopes.indexOf(scope) + step + scopes.length) % scopes.length])
+    header.querySelector<HTMLElement>('[aria-selected="true"]')?.focus()
+  })
+  const settingsBtn = iconButton('settings', 'Provider settings', () => {
+    showVisibility = !showVisibility
+    void draw()
+  })
+  settingsBtn.setAttribute('aria-pressed', String(showVisibility))
+  header.replaceChildren(
+    list,
+    iconButton('search', 'Search', () => {
+      showVisibility = false
+      setQuery('')
+    }),
+    iconButton('refresh', 'Refresh', () => void refresh()),
+    settingsBtn
+  )
+}
+
+function searchInput(value: string, placeholder: string, onInput: (value: string) => void): HTMLInputElement {
+  const attrs = { 'aria-label': placeholder }
+  const input = el('input', { className: 'search', type: 'search', placeholder, value, attrs })
+  input.addEventListener('input', () => onInput(input.value))
+  return input
+}
+
+/** The magnifier on the tabs: files, skills and extensions of every tab, then settings. */
+function drawSearch(snap: HubSnapshot, value: string): void {
+  const id = drawId
+  const visibleClis = CLIS.filter((cli) => isScopeVisible(snap, cli))
+  const drawResults = () => {
+    const text = query ?? ''
+    const found = searchGroups(snap, text)
+    for (const cli of visibleClis) {
+      const loaded = settings.get(cli)
+      const rows = loaded ? searchSettings(loaded, text, 20) : []
+      if (rows.length > 0) found.push({ title: `${SCOPE_LABELS[cli]} settings`, rows })
+    }
+    show(text.trim() ? found : [], text.trim() ? 'No results' : '')
+  }
+  const input = searchInput(value, 'Search files, skills and settings', (text) => {
+    query = text
+    drawResults()
+  })
+  header.replaceChildren(
+    el('span', { className: 'row-icon' }, icon('search')),
+    input,
+    iconButton('close', 'Close search', () => setQuery(null))
+  )
+  drawResults()
+  input.focus()
+  for (const cli of visibleClis) {
+    void loadSettings(cli).then(
+      () => id === drawId && query?.trim() && drawResults(),
+      () => {}
+    )
+  }
+}
+
+function drawCrumbs(page: Page, ...buttons: HTMLElement[]): void {
+  const parent = trail.at(-2)?.page.title ?? (query === null ? SCOPE_LABELS[scope] : 'Search')
+  const crumbs = el(
+    'div',
+    { className: 'crumbs' },
+    el('button', { onclick: back }, parent),
+    '/',
+    el('b', { title: page.title }, page.title)
+  )
+  header.replaceChildren(iconButton('back', 'Back', back), crumbs, ...buttons)
+}
+
+function drawFile(page: Page, file: FilePreviewResult): void {
+  const buttons: HTMLElement[] = []
+  if (file.isMarkdown && file.content) {
+    const toggle = iconButton('code', showSource ? 'Show formatted' : 'Show source', () => {
+      showSource = !showSource
+      drawFile(page, file)
+    })
+    toggle.setAttribute('aria-pressed', String(showSource))
+    buttons.push(toggle)
+  }
+  if (file.canEdit) {
+    buttons.push(iconButton('edit', 'Edit', () => drawFileEditor(page, file)))
+  }
+  if (file.canOpen) {
+    buttons.push(iconButton('open', 'Open in editor', () => void openInEditor(file.path)))
+  }
+  drawCrumbs(page, ...buttons)
+
+  const facts = [
+    file.redacted && 'Press ******** to copy',
+    file.truncated && 'Start of file only',
+    file.sizeBytes > 0 && formatSize(file.sizeBytes)
+  ]
+  const meta = el(
+    'div',
+    { className: 'file-meta' },
+    el('span', { className: 'path', title: file.path }, file.path),
+    ...facts.map((fact) => fact && el('span', {}, fact))
+  )
+  main.replaceChildren(meta, fileBody(file))
+}
+
+function drawFileEditor(page: Page, file: FilePreviewResult): void {
+  const before = file.exists ? file.content : ''
+  const text = el('textarea', {
+    className: 'code file',
+    value: before.replace(/\r\n/g, '\n'),
+    spellcheck: false,
+    attrs: { 'aria-label': page.title }
+  })
+  const close = () => {
+    trackDraft(text)
+    void draw()
+  }
+  let isSaving = false
+  const submit = async () => {
+    if (isSaving) return
+    isSaving = true
+    text.readOnly = true
+    try {
+      const after = text.value
+      await orca.plugin.request('hub.saveFile', { home: home(), path: file.path, before, after })
+      say('Saved')
+      close()
+      await updateSnapshot()
+    } catch (error) {
+      say(message(error), true)
+    }
+    isSaving = false
+    text.readOnly = false
+  }
+  text.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      event.stopPropagation()
+      if (mayLeave()) close()
+    }
+    if (event.key.toLowerCase() !== 's' || !(event.ctrlKey || event.metaKey)) return
+    event.preventDefault()
+    void submit()
+  })
+  const button = (label: string, onclick: () => void) => el('button', { className: 'tab', onclick }, label)
+  header.replaceChildren(
+    el('div', { className: 'crumbs' }, el('b', {}, page.title)),
+    button('Cancel', () => mayLeave() && close()),
+    button('Save', () => void submit())
+  )
+  main.replaceChildren(el('div', { className: 'group' }, text))
+  trackDraft(text)
+  text.focus()
+}
+
+/** The models of a bot's agent come from its CLI, which can take a few seconds. */
+async function drawBot(snap: HubSnapshot, page: Page & { kind: 'bot' }): Promise<void> {
+  const id = drawId
+  const bot = snap.bots.find((b) => b.id === page.id)
+  const folder = page.id
+  const actionRows: HTMLElement[] = []
+  if (bot?.leftover) {
+    const remove = () =>
+      void orca.plugin.request('bots.deleteLeftover', { home: home(), folder }).then(
+        (next) => {
+          snapshot = next
+          back()
+          say('Moved to ~/.skill-ops/deleted')
+        },
+        (error: unknown) => say(message(error), true)
+      )
+    actionRows.push(askFirst('Delete folder', 'Click again to delete this folder', remove))
+  } else if (bot?.orca) {
+    const openBot = () =>
+      void orca.plugin.request('bots.open', { folder }).catch((error: unknown) => say(message(error), true))
+    const title = 'Change project, pause or delete it in the bot settings'
+    actionRows.push(el('button', { className: 'row action', onclick: openBot, title }, 'Open in Orca'))
+  }
+  const drawAll = (models: AgentModel[]) => {
+    show(botGroups(snap, page.id, models), 'This bot no longer exists')
+    if (actionRows.length > 0) main.append(section('', ...actionRows))
+  }
+  drawAll([])
+  const agent = bot?.orca?.agent
+  if (!agent) return
+  const pending = botModels.get(agent) ?? orca.plugin.request('bots.models', { agent })
+  botModels.set(agent, pending)
+  const models = await pending.catch(() => {
+    botModels.delete(agent)
+    return []
+  })
+  if (id === drawId && models.length > 0) drawAll(models)
+}
+
+/** Orca puts back a memory line that was edited out, so facts go through its own command. */
+async function drawMemory(page: Page & { kind: 'memory' }): Promise<void> {
+  const id = drawId
+  const { folder, path, title } = page
+  const file = await orca.plugin.request('hub.readFile', { path })
+  if (id !== drawId) return
+  const rows = memoryFacts(file.content).map((fact) => {
+    const forget = async () => {
+      try {
+        await orca.plugin.request('bots.forget', { home: home(), folder, fact })
+        say('Forgotten')
+      } catch (error) {
+        say(message(error), true)
+      }
+      await redraw()
+    }
+    let asked = false
+    const remove = iconButton('close', 'Forget', () => {
+      if (asked) return void forget()
+      asked = true
+      remove.replaceChildren('Forget?')
+      remove.classList.add('asking')
+    })
+    return el('div', { className: 'row option' }, el('span', { className: 'option-text' }, fact), remove)
+  })
+  const open = drawRow({ title: 'Open file', page: { kind: 'file', title, path } }, actions)
+  main.replaceChildren(...(rows.length > 0 ? [section('Facts', ...rows)] : [note('No facts yet')]), section('', open))
+}
+
+function fileBody(file: FilePreviewResult): HTMLElement {
+  if (file.error) {
+    return note(file.error.startsWith('ENOENT') ? 'This file does not exist yet' : file.error)
+  }
+  if (!file.content) return note('This file is empty')
+  const text = file.content.replace(/\r\n/g, '\n')
+  if (file.redacted) {
+    const copy = (tag: string) => copySecret({ path: file.path }, tag)
+    return el('pre', { className: 'wrap' }, ...textWithSecrets(text, copy))
+  }
+  if (!file.isMarkdown || showSource) return el('pre', { className: 'wrap' }, text)
+  return renderMarkdown(text, openLink)
+}
+
+/** All settings of a CLI: a search box over the changed ones and the groups. */
+function drawSettingsHome(page: Page & { kind: 'settings' }, loaded: CliSettings): void {
+  const results = el('div', { className: 'stack' })
+  const drawResults = () => {
+    const text = page.query ?? ''
+    const rows = searchSettings(loaded, text)
+    const groups = text.trim() ? (rows.length > 0 ? [{ title: 'Results', rows }] : []) : settingsGroups(loaded)
+    results.replaceChildren(...drawGroups(groups, 'No results', actions))
+  }
+  const input = searchInput(page.query ?? '', `Search ${loaded.fields.length} settings`, (text) => {
+    page.query = text
+    drawResults()
+  })
+  drawResults()
+  const box = el('label', { className: 'search-box' }, icon('search'), input)
+  main.replaceChildren(box, ...(loaded.error ? [note(loaded.error)] : []), results)
+}
+
+async function drawSettingsPage(page: Page & { cli: CliId }): Promise<void> {
+  const id = drawId
+  if (!settings.has(page.cli)) main.replaceChildren(note('Reading settings. The first time after a CLI update this takes a little longer…'))
+  const loaded = await loadSettings(page.cli)
+  if (id !== drawId) return
+  if (page.kind === 'settings') drawSettingsHome(page, loaded)
+  // Without the file, every setting would look as if it were not set.
+  else if (loaded.error) main.replaceChildren(note(loaded.error))
+  else if (page.kind === 'settings-group') show(settingsInGroup(loaded, page.title), 'Nothing here')
+  else if (page.kind === 'unknown-setting') {
+    const change: Change = { kind: 'setting', cli: page.cli, path: page.path, shown: {} }
+    const onclick = () => void apply(change, undefined).then((worked) => worked && back())
+    main.replaceChildren(
+      section('Problem', drawRow({ title: page.reason }, actions), drawRow({ title: 'Key', value: idOf(page.path) }, actions)),
+      section('', el('button', { className: 'row action', onclick }, 'Remove from file'))
+    )
+  } else if (page.kind === 'setting') {
+    const field = loaded.fields.find((f) => idOf(f.path) === page.id)
+    if (!field) return main.replaceChildren(note('Not a setting in this version'))
+    const fail = (text: string) => say(text, true)
+    const copy = (tag: string) => copySecret({ cli: page.cli, id: page.id }, tag)
+    main.replaceChildren(
+      ...drawSetting(loaded, field, { ...actions, fail, openLink, copySecret: copy, suggest: (f) => suggest(page.cli, f) })
+    )
+  }
+}
+
+/** Files and skills are read from disk each time their page is drawn. */
+async function drawPage(snap: HubSnapshot, page: Page): Promise<void> {
+  const id = drawId
+  drawCrumbs(page)
+  try {
+    switch (page.kind) {
+      case 'built-in':
+        return show(builtInGroups(snap, page.scope), 'No built-in skills')
+      case 'bot':
+        return await drawBot(snap, page)
+      case 'memory':
+        return await drawMemory(page)
+      case 'extension':
+        return show(extensionGroups(snap, page.item, page.scope), '')
+      case 'folder':
+        return show([{ title: 'Files', rows: nodeRows(page.nodes) }], '')
+      case 'skill': {
+        const skillPath = page.skill.path
+        const { nodes } = await orca.plugin.request('hub.listSkillFiles', { skillPath })
+        if (id === drawId) show(skillGroups(snap, page.skill, nodes), 'This skill has no files')
+        return
+      }
+      case 'file': {
+        const input = page.redact ? { path: page.path, redact: true } : { path: page.path }
+        const file = await orca.plugin.request('hub.readFile', input)
+        if (id === drawId) drawFile(page, file)
+        return
+      }
+      default:
+        await drawSettingsPage(page)
+    }
+  } catch (error) {
+    if (id === drawId) main.replaceChildren(note(message(error)))
+  }
+}
+
+async function draw(scrollTop = 0): Promise<void> {
+  const id = ++drawId
+  if (!snapshot) return
+  const page = trail.at(-1)?.page
+  if (page) await drawPage(snapshot, page)
+  else if (query !== null) drawSearch(snapshot, query)
+  else {
+    drawTabs(snapshot)
+    const visible = visibleScopes(snapshot)
+    const nodes: HTMLElement[] = []
+    if (showVisibility) nodes.push(drawVisibilityPanel(snapshot))
+    if (visible.length === 0) {
+      nodes.push(note('All provider tabs are hidden. Enable a provider above or restore defaults.'))
+      main.replaceChildren(...nodes)
+    } else {
+      if (!visible.includes(scope)) scope = visible[0]
+      const scopeSnap = scope !== 'bots' ? snapshot.scopes[scope] : undefined
+      const missing = scopeSnap ? !scopeSnap.exists : false
+      nodes.push(...drawGroups(scopeGroups(snapshot, scope), missing ? 'Not installed' : 'Nothing here yet', actions))
+      if (scopeSnap?.runtimeNote && !missing) {
+        nodes.push(el('p', { className: 'runtime-note' }, scopeSnap.runtimeNote))
+      }
+      main.replaceChildren(...nodes)
+    }
+  }
+  if (id === drawId) main.scrollTop = scrollTop
+}
+
+/** Draws the same page again and gives the focus back to the control that had it. */
+async function redraw(): Promise<void> {
+  const key = document.activeElement?.getAttribute('data-key')
+  await draw(main.scrollTop)
+  if (!key) return
+  const same = Array.from(main.querySelectorAll<HTMLElement>('[data-key]')).find((e) => e.dataset.key === key)
+  same?.focus({ preventScroll: true })
+}
+
+// Moving around
+
+/** Asks once before text that is not saved is lost; doing it again within a few seconds means yes. */
+function mayLeave(): boolean {
+  if (!hasDrafts() || Date.now() - askedToLeave < 4000) return true
+  askedToLeave = Date.now()
+  say('Not saved yet. Do it again to discard your changes', true)
+  return false
+}
+
+function open(page: Page): void {
+  if (!mayLeave()) return
+  trail.push({ page, cameFrom: main.scrollTop })
+  showSource = false
+  void draw()
+}
+
+function back(): void {
+  if (!mayLeave()) return
+  const left = trail.pop()
+  showSource = false
+  void draw(left?.cameFrom)
+}
+
+function setQuery(next: string | null): void {
+  query = next
+  void draw()
+}
+
+function selectScope(id: ScopeId): void {
+  scope = id
+  void draw()
+  void orca.storage.set('scope', id).catch(() => {})
+}
+
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return
+  if (trail.length > 0) back()
+  else if (query !== null) setQuery(null)
+  else if (showVisibility) {
+    showVisibility = false
+    void draw()
+  }
+})
+
+// Settings
+
+async function loadSettings(cli: CliId): Promise<CliSettings> {
+  const known = settings.get(cli)
+  if (known) return known
+  // Right after a CLI update the list of its settings is made anew, which takes longer.
+  const loaded = await orca.plugin.request('settings.load', { cli }, { timeoutMs: 120_000 })
+  if (!loaded.error) settings.set(cli, loaded)
+  return loaded
+}
+
+function suggest(cli: CliId, field: SettingField): Promise<string[]> {
+  const id = idOf(field.path)
+  const key = `${cli} ${id}`
+  const pending = suggestions.get(key) ?? orca.plugin.request('settings.suggest', { cli, id })
+  suggestions.set(key, pending)
+  pending.catch(() => suggestions.delete(key))
+  return pending
+}
+
+/** Settings the tabs show too, as switches of plugins, servers and skills. */
+const SHOWN_ON_TABS = /^(enabledPlugins|skillOverrides|plugins|mcp_servers|skills)$/
+
+async function apply(change: Change, value: JsonValue | undefined, saved?: () => void): Promise<boolean> {
+  let worked = false
+  try {
+    if (change.kind === 'setting') {
+      const { cli, path, shown } = change
+      const input = { home: home(), cli, path, shown }
+      const state = await orca.plugin.request('settings.save', value === undefined ? input : { ...input, value })
+      const known = settings.get(cli)
+      if (known) settings.set(cli, { ...known, ...state })
+      if (cli === 'codex' && path[0] === 'model') suggestions.clear() // Effort levels depend on it
+      if (SHOWN_ON_TABS.test(path[0])) await updateSnapshot()
+    } else if (change.kind === 'bot') {
+      if (typeof value !== 'string') return false
+      const input = { home: home(), folder: change.folder, [change.field]: value }
+      snapshot = await orca.plugin.request('bots.set', input)
+    } else {
+      snapshot = await orca.plugin.request('hub.switch', { home: home(), ...change.target, value: String(value) })
+      if (change.target.cli === 'shared') settings.clear()
+      else if (CLIS.includes(change.target.cli as CliId)) settings.delete(change.target.cli as CliId)
+    }
+    worked = true
+    saved?.()
+    say(change.kind === 'use' && change.target.kind === 'skill' ? 'Saved · applies to new agent sessions' : 'Saved')
+  } catch (error) {
+    say(message(error), true)
+  }
+  // Text that was refused, or typed meanwhile, stays in its box.
+  if (!hasDrafts()) await redraw()
+  return worked
+}
+
+async function updateSnapshot(): Promise<void> {
+  // The tabs only; what was saved is saved even when this fails.
+  snapshot = await orca.plugin.request('hub.snapshot').catch(() => snapshot)
+}
+
+// Talking to Orca
+
+async function openInEditor(path: string): Promise<void> {
+  try {
+    const result = await orca.plugin.request('hub.openInOrca', { path })
+    if (!result.opened) say(result.reason ?? 'Could not open this file', true)
+  } catch (error) {
+    say(message(error), true)
+  }
+}
+
+function update(next: HubSnapshot): void {
+  const isOtherHome = snapshot !== null && snapshot.homeDir !== next.homeDir
+  snapshot = next
+  settings.clear()
+  suggestions.clear()
+  botModels.clear()
+  const visible = visibleScopes(next)
+  if (!visible.includes(scope)) {
+    const nextScope = visible[0] ?? 'shared'
+    scope = nextScope
+    if (visible.length > 0) void orca.storage.set('scope', nextScope).catch(() => {})
+  }
+  if (isOtherHome) {
+    // Open pages belong to files of the old home folder.
+    trail = []
+    void draw()
+  } else if (!hasDrafts()) void redraw()
+}
+
+async function refresh(): Promise<void> {
+  const button = header.querySelector<HTMLButtonElement>('[aria-label="Refresh"]')
+  if (button) button.disabled = true
+  try {
+    update(await orca.plugin.request('hub.snapshot'))
+  } catch (error) {
+    if (button) button.disabled = false
+    const retry = el('button', { className: 'tab', onclick: () => void refresh() }, 'Try again')
+    main.replaceChildren(note(message(error)), retry)
+  }
+}
+
+async function start(): Promise<void> {
+  const saved = await orca.storage.get('scope').catch(() => null)
+  if (typeof saved === 'string' && saved in SCOPE_LABELS) scope = saved as ScopeId
+  await refresh()
+}
+
+let lastFocusSync = 0
+window.addEventListener('focus', () => {
+  if (Date.now() - lastFocusSync < 3000 || hasDrafts() || trail.at(-1)?.page.kind === 'file') return
+  lastFocusSync = Date.now()
+  void orca.plugin.request('hub.snapshot').then(update, () => {})
+})
+
+orca.plugin.on('hub.refreshed', ({ snapshot: next }) => update(next))
+void start()
