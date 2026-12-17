@@ -18,7 +18,7 @@ An [Orca](https://orca.dev) sidebar panel for the global files, skill activation
 In Orca, open Settings → Plugins or run:
 
 ```text
-orca plugin install artyom-kouznetsov/skill-ops
+orca-ide plugin install artyom-kouznetsov/skill-ops
 ```
 
 Forked from [Agent Hub 0.6.0](https://github.com/Weber-PKU/agent-orca-hub) by [Weber-PKU](https://github.com/Weber-PKU), extended with cross-provider skill activation toggles, DeepSeek Harness support, project/shared skill controls, and provider tab visibility.
