@@ -1,4 +1,5 @@
 // Finds the installed CLIs, asks their version, and talks to Codex's app server.
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { spawn } from 'node:child_process'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
@@ -115,6 +116,17 @@ export async function installedCli(id: SkillProviderId): Promise<InstalledCli | 
   return found
 }
 
+type CodexRequest = (method: string, params: JsonValue) => Promise<JsonValue>
+const session = new AsyncLocalStorage<{ program: string; home: string; call: CodexRequest }>()
+
+// Only nested operations in this transaction can reuse the app-server.
+export async function codexTransaction<T>(home: string, work: () => Promise<T>): Promise<T> {
+  const installed = await installedCli('codex')
+  if (!installed) throw new Error('Codex is not installed')
+  const program = installed.path
+  return withCodex(program, home, (call) => session.run({ program, home, call }, work))
+}
+
 /**
  * One short conversation with `codex app-server`. Codex reads and writes its own config there, so
  * comments survive and it refuses values it would not load.
@@ -124,6 +136,8 @@ export async function withCodex<T>(
   codexHome: string,
   work: (call: (method: string, params: JsonValue) => Promise<JsonValue>) => Promise<T>
 ): Promise<T> {
+  const existing = session.getStore()
+  if (existing && existing.program === program && existing.home === codexHome) return work(existing.call)
   const child = spawn(program, ['app-server'], {
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'ignore'],
@@ -132,7 +146,9 @@ export async function withCodex<T>(
   const waiting = new Map<number, { resolve: (v: JsonValue) => void; reject: (e: Error) => void }>()
   let nextId = 0
   let buffer = ''
+  let stopped: Error | undefined
   const fail = (error: Error) => {
+    stopped = error
     for (const { reject } of waiting.values()) reject(error)
     waiting.clear()
   }
@@ -167,20 +183,30 @@ export async function withCodex<T>(
   const send = (message: object) => child.stdin?.write(`${JSON.stringify(message)}\n`)
   const call = (method: string, params: JsonValue) =>
     new Promise<JsonValue>((resolve, reject) => {
+      if (stopped) return reject(stopped)
       const id = ++nextId
-      waiting.set(id, { resolve, reject })
+      // A profile transaction can span many requests on one app-server.
+      const timer = setTimeout(() => {
+        fail(new Error('Codex did not answer in time'))
+        child.kill()
+      }, 20_000)
+      waiting.set(id, {
+        resolve(value) {
+          clearTimeout(timer)
+          resolve(value)
+        },
+        reject(error) {
+          clearTimeout(timer)
+          reject(error)
+        }
+      })
       send({ id, method, params })
     })
-  const timer = setTimeout(() => {
-    fail(new Error('Codex did not answer in time'))
-    child.kill()
-  }, 20_000)
   try {
     await call('initialize', { clientInfo: { name: 'skill-ops', title: 'Skill Ops', version: '1' } })
     send({ method: 'initialized' })
     return await work(call)
   } finally {
-    clearTimeout(timer)
     child.kill()
     await exited // It holds files in its folder until then
   }

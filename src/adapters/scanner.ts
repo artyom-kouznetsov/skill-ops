@@ -820,6 +820,13 @@ async function scanCodexScope(
     readCodexSkillsRules(homeDir)
   ])
 
+  const override = await inspectInstructionFile({
+    id: 'codex:AGENTS.override.md',
+    scope: 'codex',
+    title: 'AGENTS.override.md',
+    category: 'instruction',
+    filePath: path.join(rootPath, 'AGENTS.override.md')
+  })
   const instructions: InstructionItem[] = [
     await inspectInstructionFile({
       id: 'codex:AGENTS.md',
@@ -829,6 +836,7 @@ async function scanCodexScope(
       filePath: path.join(rootPath, 'AGENTS.md')
     })
   ]
+  if (override.status !== 'missing') instructions.unshift(override)
 
   const rulesDir = path.join(rootPath, 'rules')
   const extensions: ExtensionItem[] = []
@@ -1048,27 +1056,21 @@ async function scanAgyScope(
     findAgyBuiltinSkillsDir(homeDir)
   ])
 
-  const geminiMdRoot = path.join(rootPath, 'GEMINI.md')
-  const geminiMdConfig = path.join(configDir, 'GEMINI.md')
-  let primaryGeminiMd = await inspectInstructionFile({
-    id: 'agy:GEMINI.md',
-    scope: 'agy',
-    title: 'GEMINI.md',
-    category: 'instruction',
-    filePath: geminiMdRoot
-  })
-  if (primaryGeminiMd.status === 'missing') {
-    const alt = await inspectInstructionFile({
-      id: 'agy:GEMINI.md',
-      scope: 'agy',
-      title: 'GEMINI.md',
-      category: 'instruction',
-      filePath: geminiMdConfig
-    })
-    if (alt.status !== 'missing') primaryGeminiMd = alt
+  const instructions: InstructionItem[] = []
+  for (const root of agyRoots) {
+    const global = root.id === 'agy-global'
+    const info = {
+      id: global ? 'agy:GEMINI.md' : root.id + ':GEMINI.md',
+      scope: 'agy' as const,
+      title: global ? 'GEMINI.md' : root.label + ' - GEMINI.md',
+      category: 'instruction' as const
+    }
+    const primary = await inspectInstructionFile({ ...info, filePath: path.join(root.rootDir, 'GEMINI.md') })
+    const alternate = primary.status === 'missing'
+      ? await inspectInstructionFile({ ...info, filePath: path.join(root.configDir, 'GEMINI.md') })
+      : undefined
+    instructions.push(alternate && alternate.status !== 'missing' ? alternate : primary)
   }
-
-  const instructions: InstructionItem[] = [primaryGeminiMd]
   const hooksFile = await inspectInstructionFile({
     id: 'agy:hooks.json',
     scope: 'agy',
@@ -1535,7 +1537,15 @@ async function scanDshScope(
     label: 'DeepSeek Harness',
     rootPath,
     exists,
-    instructions: [],
+    instructions: [
+      await inspectInstructionFile({
+        id: 'dsh:AGENTS.md',
+        scope: 'dsh',
+        title: 'AGENTS.md',
+        category: 'instruction',
+        filePath: path.join(rootPath, 'AGENTS.md')
+      })
+    ],
     customSkills: customSkills.sort((a, b) => a.name.localeCompare(b.name)),
     systemSkills: systemSkills.sort((a, b) => a.name.localeCompare(b.name)),
     projectSkills: projectSkills.sort((a, b) => a.name.localeCompare(b.name)),

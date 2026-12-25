@@ -2,14 +2,14 @@
 
 An [Orca](https://orca.dev) sidebar panel for the global files, skill activation toggles, and settings of your coding agents.
 
-![Three pages of the Skill Ops panel: the Codex tab with skill switches and project skills, a Shared skill detail page with per-provider toggles, and the DeepSeek tab with provider visibility settings.](assets/cover.png)
+![Skill Ops showing Simple switches, a list of profiles and Advanced activation rules.](assets/cover.png)
 
 | Tab | Folder | Shows |
 | --- | --- | --- |
 | Claude | `~/.claude` | `CLAUDE.md`, skills, plugins, MCP servers, settings, scripts |
 | Codex | `~/.codex` | `AGENTS.md`, rules, skills, MCP servers, plugins, `config.toml`, hooks |
 | AGY | `~/.gemini` | `GEMINI.md`, skills, MCP servers, plugins, config, hooks |
-| DeepSeek | `~/.dsh` | Skills (user, shared and project), `cordis.patch.yml` |
+| DeepSeek | `$DSH_HOME` (default `~/.dsh`) | `AGENTS.md`, skills (user, shared and project), `cordis.patch.yml` |
 | Shared | `~/.agents` | Skills and hooks shared between agents |
 | Bots | `~/.orca/bots` | Each Orca bot's project, workspaces, model, memory, files and skills |
 
@@ -25,7 +25,37 @@ Forked from [Agent Hub 0.6.0](https://github.com/Weber-PKU/agent-orca-hub) by [W
 
 The plugin runs with full access, because it reads and changes files in your home folder. Orca shows what it asks for before it starts.
 
-Tested on Linux Mint with Orca 1.4.311 (the upstream Agent Hub 0.6.0 base was also tested on Windows 11 with Orca 1.4.308). Windows and macOS are supported in the code; Skill Ops 0.1.0 is not yet tested on Windows or macOS.
+Tested on Linux Mint with Orca 1.4.312 (the upstream Agent Hub 0.6.0 base was also tested on Windows 11 with Orca 1.4.308). Windows and macOS are supported in the code; Skill Ops 0.2.0 is not yet tested on Windows or macOS.
+
+## Profiles
+
+Open **Profile** on the Claude, Codex, AGY or DeepSeek tab. Choose **New profile**, enter a name and select **Create and activate**. The model is optional where the CLI offers model selection. DeepSeek profiles control skills and instructions.
+
+- **Default** uses your existing configuration. A new profile inherits it. Choose another profile under **Based on** to copy its overrides once.
+- Edit the active profile with the usual controls. Skill Ops remembers skill, plugin and Codex MCP switches, editable instruction files, and supported settings. Secrets, environment variables and raw provider collections stay global. Select an override twice to return it to Default.
+- Switching writes to that provider's shared configuration. Start a new agent session to pick up changes. Profiles do not isolate concurrent sessions.
+- Duplicate, rename or delete the active named profile. Deleting it restores Default. Profiles are stored under `~/.skill-ops/profiles`.
+- **Export profile** includes Simple overrides, saved Advanced rules and conditions, the active mode, switches, model, effort and context limits. Copy it into **Import profile** for the same provider. Review it first. Imports are limited to 256 KiB. Install the referenced tools and skills first. Unchanged Auto rules, project-specific skill paths, plugin cache paths, instructions and hook commands are omitted. AGY built-in skills use stable keys across sessions. Existing version 2 exports may contain extra Auto entries for absent skills. These do not block import.
+
+### Skill mode and instructions
+
+Toggle **Skill mode** on the provider tab to switch immediately. In Advanced, open the chevron beside the switch to edit activation rules. **Simple** keeps the usual provider switches. On the first **Advanced** save, the editor starts with those switches. Each profile remembers its mode and keeps both sets separately. Switching to Simple restores its switches and removes generated rules. Model, effort, MCP, hooks and profile instructions are shared across modes. Version 2 exports retain Advanced rules even in Simple mode. Review conditions before sharing or importing. Inherit uses the destination provider’s Default. Older version 1 profiles open in Simple mode.
+
+In Advanced choose Auto, Disabled, Manual, Always or Conditional. Enter one short condition for Conditional. Inherit follows Default's current mode. Hidden rules in Simple have no effect. Claude also supports Name only. Its Simple skill card exposes the native Invocation setting. Manual maps to Only when I ask. When a shared skill has an Advanced provider, open its card to change each provider separately. Other Manual rules, Always and Conditional are instructions for the agent, so compliance depends on the model. Skill files are unchanged. Hover a duplicate row to check its full target.
+
+Open **Profile > Instructions**. Edit the global text in Default. Named profiles offer three modes. Inherit uses the global text, Append adds to it and Replace substitutes it. **Preview** shows your draft with generated rules before you apply it. Switching views preserves your draft. Default in Simple mode hides the switch when the views are identical. The token estimate uses four UTF-8 bytes per token and excludes project instructions and other context. Select **Apply** to save and start a new session. Instruction edits are limited to 128 KiB. Skill Ops preserves edits outside its generated block. If the block itself changes, review **Instructions**. The recovery action keeps the text, removes the markers and switches to Simple. Remove any unwanted activation instructions from the retained text before turning Advanced back on.
+
+### Instruction paths and linked files
+
+- Codex uses a nonempty `AGENTS.override.md` ahead of `AGENTS.md`.
+- DeepSeek uses `$DSH_HOME/AGENTS.md` when the worker sees `DSH_HOME` for the current user. An alternate home configured in Skill Ops stays isolated and uses its own `.dsh/AGENTS.md`.
+- To edit a symlink, open **Profile > Instructions**. Check the source and resolved path, then confirm **Allow linked Markdown file**. Permission lasts until the worker restarts and applies to that specific link and target. A changed destination requires new approval. The target must be an existing regular Markdown file. Skill Ops backs up and writes the target, preserving the link. A shared target can affect other tools.
+- AGY keeps the main profile text in its global file and applies activation rules separately to the global home and detected Orca homes (`antigravity-agy-chat` and `antigravity-chat`). Each home uses `GEMINI.md` or its existing `config/GEMINI.md` if the root file is absent. **Instructions** shows each file. Copies of a skill in one home must agree on the rule when enabled. Different homes can have different rules. If a new runtime appears, review and apply its rules. The panel verifies files on disk, not which home the running agent loaded.
+
+### Before disabling or uninstalling
+
+Select **Default** and then **Simple** on each provider tab. Check the files before removing the plugin. Disabling Skill Ops leaves provider settings and generated instructions on disk. For recovery, check `~/.skill-ops/backups/` and the displaced values in `base` in `~/.skill-ops/profiles/<provider>.json`. Keep these files private. A damaged profile file affects its provider. Restore a working copy with the plugin closed.
+
 
 ## Settings
 

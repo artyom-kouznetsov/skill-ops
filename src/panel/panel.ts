@@ -5,6 +5,7 @@ import type {
   FilePreviewResult,
   HubSnapshot,
   JsonValue,
+  ProfileAction,
   ProviderVisibility,
   ScopeId,
   SettingField
@@ -13,6 +14,7 @@ import { el, hasDrafts, icon, textWithSecrets, trackDraft, type IconName } from 
 import { renderMarkdown } from './markdown.ts'
 import { askFirst, drawGroups, drawRow, note, section, type Actions } from './rows.ts'
 import { drawSetting } from './setting-page.ts'
+import { profilePage } from './profiles.ts'
 import { idOf, searchSettings, settingsGroups, settingsInGroup } from './settings-model.ts'
 import {
   PROVIDER_NAMES,
@@ -454,6 +456,11 @@ async function drawSettingsPage(page: Page & { cli: CliId }): Promise<void> {
   } else if (page.kind === 'setting') {
     const field = loaded.fields.find((f) => idOf(f.path) === page.id)
     if (!field) return main.replaceChildren(note('Not a setting in this version'))
+    const profile = snapshot?.profiles?.[page.cli]
+    if (profile && (profile.advanced || profile.active !== 'Default') &&
+        ['skills', 'skillOverrides', 'mcp_servers', 'plugins', 'enabledPlugins'].includes(field.path[0])) {
+      return main.replaceChildren(note('Edit individual items on the provider tab while a profile or Advanced is active.'))
+    }
     const fail = (text: string) => say(text, true)
     const copy = (tag: string) => copySecret({ cli: page.cli, id: page.id }, tag)
     main.replaceChildren(
@@ -462,12 +469,65 @@ async function drawSettingsPage(page: Page & { cli: CliId }): Promise<void> {
   }
 }
 
+let changingProfile = false
+
+async function drawProfiles(snap: HubSnapshot, page: Extract<Page, { kind: 'profiles' }>): Promise<void> {
+  const id = drawId
+  const cli = page.provider
+  const profiles = snap.profiles?.[cli]
+  if (!profiles) return main.replaceChildren(note('Refresh to load profiles'))
+  if (profiles.error) return main.replaceChildren(note(profiles.error))
+  if (page.mode) main.replaceChildren(note('Loading profile...'))
+  const input = { cli, home: snap.homeDir, shown: profiles.revision }
+  const editor = page.mode && ['instructions','policies'].includes(page.mode)
+    ? await orca.plugin.request('profiles.editor',input) : undefined
+  const exported = page.mode === 'export' ? await orca.plugin.request('profiles.export', input) : undefined
+  if (id !== drawId) return
+  if (page.mode === 'policies' && (!profiles.advanced || !editor?.rules.length)) {
+    return main.replaceChildren(note(profiles.advanced ? 'No configurable skills' : 'Switch to Advanced on the provider tab'))
+  }
+  const submit = async (action: ProfileAction) => {
+    if (changingProfile) return
+    changingProfile = true
+    say('Applying profile...')
+    main.inert = true
+    header.inert = true
+    try {
+      const next = await orca.plugin.request('profiles.change', { ...input, action }, { timeoutMs: 120_000 })
+      if (action.kind==='approve-link') {
+        main.replaceChildren()
+        update(next)
+        say('Linked file allowed until worker restart')
+        return
+      }
+      if (page.mode) trail.pop()
+      main.replaceChildren()
+      update(next)
+      if (next.writeWarning) say(next.writeWarning, true)
+      else say(action.kind === 'rename' ? 'Renamed' : 'Applied to new sessions')
+    } catch (error) {
+      say(message(error), true)
+    } finally {
+      main.inert = false
+      header.inert = false
+      changingProfile = false
+    }
+  }
+  const models = () => cli === 'dsh' ? Promise.resolve([]) : orca.plugin.request('settings.suggest', { cli, id: 'model' })
+  main.replaceChildren(...profilePage(page, profiles, actions, submit, models, exported, editor))
+  main.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>('input, textarea, select').forEach(box => {
+    if (!(box instanceof HTMLTextAreaElement && box.readOnly)) trackDraft(box)
+  })
+}
+
 /** Files and skills are read from disk each time their page is drawn. */
 async function drawPage(snap: HubSnapshot, page: Page): Promise<void> {
   const id = drawId
   drawCrumbs(page)
   try {
     switch (page.kind) {
+      case 'profiles':
+        return await drawProfiles(snap, page)
       case 'built-in':
         return show(builtInGroups(snap, page.scope), 'No built-in skills')
       case 'bot':
@@ -516,6 +576,26 @@ async function draw(scrollTop = 0): Promise<void> {
       if (!visible.includes(scope)) scope = visible[0]
       const scopeSnap = scope !== 'bots' ? snapshot.scopes[scope] : undefined
       const missing = scopeSnap ? !scopeSnap.exists : false
+      if (scope !== 'bots' && scope !== 'shared' && snapshot.profiles?.[scope] && !missing) {
+        const profile = snapshot.profiles[scope]!
+        const advanced = !!profile.advanced
+        if (profile.error) nodes.push(note(profile.error))
+        else nodes.push(section('',
+          drawRow({
+            icon: 'layers', title: 'Profile', value: profile.active,
+            page: { kind: 'profiles', title: 'Profiles', provider: scope }
+          }, actions),
+          drawRow({
+            icon: 'settings', title: 'Skill mode', value: advanced ? 'Advanced' : 'Simple',
+            control: {
+              kind: 'switch', on: advanced, reason: advanced ? 'Switch to Simple' : 'Switch to Advanced',
+              choices: [{ label: 'Advanced', value: true }, { label: 'Simple', value: false }],
+              change: { kind: 'skill-mode', cli: scope, shown: profile.revision }
+            },
+            page: advanced ? { kind: 'profiles', title: 'Activation rules', mode: 'policies', provider: scope } : undefined
+          }, actions)
+        ))
+      }
       nodes.push(...drawGroups(scopeGroups(snapshot, scope), missing ? 'Not installed' : 'Nothing here yet', actions))
       if (scopeSnap?.runtimeNote && !missing) {
         nodes.push(el('p', { className: 'runtime-note' }, scopeSnap.runtimeNote))
@@ -527,8 +607,7 @@ async function draw(scrollTop = 0): Promise<void> {
 }
 
 /** Draws the same page again and gives the focus back to the control that had it. */
-async function redraw(): Promise<void> {
-  const key = document.activeElement?.getAttribute('data-key')
+async function redraw(key = document.activeElement?.getAttribute('data-key')): Promise<void> {
   await draw(main.scrollTop)
   if (!key) return
   const same = Array.from(main.querySelectorAll<HTMLElement>('[data-key]')).find((e) => e.dataset.key === key)
@@ -571,7 +650,7 @@ function selectScope(id: ScopeId): void {
 }
 
 document.addEventListener('keydown', (event) => {
-  if (event.key !== 'Escape') return
+  if (changingProfile || event.key !== 'Escape') return
   if (trail.length > 0) back()
   else if (query !== null) setQuery(null)
   else if (showVisibility) {
@@ -605,32 +684,52 @@ const SHOWN_ON_TABS = /^(enabledPlugins|skillOverrides|plugins|mcp_servers|skill
 
 async function apply(change: Change, value: JsonValue | undefined, saved?: () => void): Promise<boolean> {
   let worked = false
+  let warning: string | undefined
+  const focus = change.kind === 'skill-mode' ? main.querySelector('[aria-busy="true"][data-key]')?.getAttribute('data-key') : undefined
   try {
-    if (change.kind === 'setting') {
+    if (change.kind === 'skill-mode') {
+      changingProfile = true
+      say('Applying skill mode...')
+      main.inert = header.inert = true
+      try {
+        const input = { home: home(), cli: change.cli, shown: change.shown }
+        const { stamp } = await orca.plugin.request('profiles.editor', input)
+        const action: ProfileAction = { kind: 'policies', stamp, advanced: value === true, rules: {} }
+        snapshot = await orca.plugin.request('profiles.change', { ...input, action }, { timeoutMs: 120_000 })
+        warning = snapshot.writeWarning
+        settings.clear()
+      } finally {
+        main.inert = header.inert = false
+        changingProfile = false
+      }
+    } else if (change.kind === 'setting') {
       const { cli, path, shown } = change
       const input = { home: home(), cli, path, shown }
       const state = await orca.plugin.request('settings.save', value === undefined ? input : { ...input, value })
+      warning = state.writeWarning
       const known = settings.get(cli)
       if (known) settings.set(cli, { ...known, ...state })
       if (cli === 'codex' && path[0] === 'model') suggestions.clear() // Effort levels depend on it
-      if (SHOWN_ON_TABS.test(path[0])) await updateSnapshot()
+      if (SHOWN_ON_TABS.test(path[0]) || snapshot?.profiles?.[cli]?.active !== 'Default') await updateSnapshot()
     } else if (change.kind === 'bot') {
       if (typeof value !== 'string') return false
       const input = { home: home(), folder: change.folder, [change.field]: value }
       snapshot = await orca.plugin.request('bots.set', input)
     } else {
       snapshot = await orca.plugin.request('hub.switch', { home: home(), ...change.target, value: String(value) })
+      warning = snapshot.writeWarning
       if (change.target.cli === 'shared') settings.clear()
       else if (CLIS.includes(change.target.cli as CliId)) settings.delete(change.target.cli as CliId)
     }
     worked = true
     saved?.()
-    say(change.kind === 'use' && change.target.kind === 'skill' ? 'Saved · applies to new agent sessions' : 'Saved')
+    if (warning) say(warning, true)
+    else say(change.kind === 'use' && change.target.kind === 'skill' ? 'Saved · applies to new agent sessions' : 'Saved')
   } catch (error) {
     say(message(error), true)
   }
   // Text that was refused, or typed meanwhile, stays in its box.
-  if (!hasDrafts()) await redraw()
+  if (!hasDrafts()) await redraw(focus)
   return worked
 }
 
@@ -669,11 +768,15 @@ function update(next: HubSnapshot): void {
   } else if (!hasDrafts()) void redraw()
 }
 
-async function refresh(): Promise<void> {
+async function refresh(selectInstalled = false): Promise<void> {
   const button = header.querySelector<HTMLButtonElement>('[aria-label="Refresh"]')
   if (button) button.disabled = true
   try {
-    update(await orca.plugin.request('hub.snapshot'))
+    const next = await orca.plugin.request('hub.snapshot')
+    if (selectInstalled) {
+      scope = visibleScopes(next).find((id) => id !== 'bots' && id !== 'shared' && next.scopes[id].exists) ?? scope
+    }
+    update(next)
   } catch (error) {
     if (button) button.disabled = false
     const retry = el('button', { className: 'tab', onclick: () => void refresh() }, 'Try again')
@@ -684,15 +787,21 @@ async function refresh(): Promise<void> {
 async function start(): Promise<void> {
   const saved = await orca.storage.get('scope').catch(() => null)
   if (typeof saved === 'string' && saved in SCOPE_LABELS) scope = saved as ScopeId
-  await refresh()
+  await refresh(!saved)
 }
 
 let lastFocusSync = 0
 window.addEventListener('focus', () => {
-  if (Date.now() - lastFocusSync < 3000 || hasDrafts() || trail.at(-1)?.page.kind === 'file') return
+  if (changingProfile || Date.now() - lastFocusSync < 3000 || hasDrafts() || trail.at(-1)?.page.kind === 'file') return
   lastFocusSync = Date.now()
   void orca.plugin.request('hub.snapshot').then(update, () => {})
 })
 
-orca.plugin.on('hub.refreshed', ({ snapshot: next }) => update(next))
+orca.plugin.on('hub.refreshed', () => {
+  if (changingProfile) return
+  const previous = snapshot
+  void orca.plugin.request('hub.snapshot').then((next) => {
+    if (!changingProfile && snapshot === previous) update(next)
+  }, () => {})
+})
 void start()

@@ -165,3 +165,10 @@ declare module 'node:crypto' {
 
 declare type Buffer = Uint8Array
 declare const Buffer: { from(text: string, encoding: 'utf16le'): Uint8Array & { toString(encoding: 'base64'): string } }
+
+declare module 'node:async_hooks' {
+  export class AsyncLocalStorage<T> {
+    getStore(): T | undefined
+    run<R>(store: T, work: () => R): R
+  }
+}

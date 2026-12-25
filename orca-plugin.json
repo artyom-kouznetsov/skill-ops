@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "skill-ops",
   "name": "Skill Ops",
-  "version": "0.1.0",
-  "description": "Browse and change the settings, instructions, skills, MCP servers, plugins and bots of Claude Code, Codex, AGY, DeepSeek Harness and Orca in one sidebar panel.",
+  "version": "0.2.0",
+  "description": "Manage profiles, skill activation rules, settings, instructions, skills, MCP servers, plugins and bots of Claude Code, Codex, AGY, DeepSeek Harness and Orca in one sidebar panel.",
   "author": {
     "name": "artyom-kouznetsov",
     "url": "https://github.com/artyom-kouznetsov"
@@ -12,7 +12,7 @@
   "license": "MIT",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "Three Skill Ops views: Codex tab with skill switches and project skills, Shared skill with per-provider toggles, and DeepSeek tab with visibility settings."
+    "alt": "Skill Ops showing Simple switches, a list of profiles and Advanced activation rules."
   },
   "engines": {
     "orca": ">=1.4.308"

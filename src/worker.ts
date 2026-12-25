@@ -23,8 +23,9 @@ import {
   setBot,
   withOrcaBots
 } from './bots.ts'
-import { canEdit, saveText } from './files.ts'
-import { loadSettings, saveSetting, saveSwitch, settingSecrets, suggestValues } from './settings/store.ts'
+import { canEdit, inTurn, instructionAccess, instructionProvider, saveText } from './files.ts'
+import { profileEditor, changeProfile, editWithProfile, exportProfile, profileSummaries } from './profiles.ts'
+import { loadSettings, reportOverrides, saveSetting, saveSwitch, settingSecrets, suggestValues } from './settings/store.ts'
 
 const VISIBILITY_KEYS: Record<ScopeId, string> = {
   claude: 'showClaude',
@@ -173,12 +174,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         scheduleExternalRefresh()
         return
       }
-      scan().then(
-        (snapshot) => {
-          if (!disposed) orca.panels.post('hub.refreshed', { snapshot })
-        },
-        (error: unknown) => orca.log(`Refresh failed: ${error instanceof Error ? error.message : error}`)
-      )
+      // Orca drops events over 256 KiB. Large snapshots fit in request replies.
+      orca.panels.post('hub.refreshed', {})
     }, delay)
     const timer = refreshTimer as unknown as { unref?: () => void }
     timer.unref?.()
@@ -239,7 +236,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     for (const dir of activeDirs) {
       if (watchers.has(dir)) continue
       try {
-        const w = watch(dir, { persistent: false }, () => scheduleExternalRefresh())
+        const w = watch(dir, { persistent: false }, (_event, filename) => {
+          if (filename && /(?:\.sqlite(?:-wal|-shm)?|\.jsonl|\.lock)$/.test(filename)) return
+          scheduleExternalRefresh()
+        })
         w.on('error', () => {
           try {
             w.close()
@@ -279,6 +279,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         visibility: opts.visibility
       })
     )
+    snapshot.profiles = await profileSummaries(homeDir)
     void syncWatchers(snapshot.homeDir, workspaces)
     return cleanJsonValue(snapshot)
   }
@@ -296,6 +297,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const homeDir = resolveHomeDir(opts.homeOverride)
     const workspaces = await listLocalWorkspaces(orca, homeDir)
     const extraRoots = await collectAllowedExtraRoots(homeDir, workspaces)
+    const access = await instructionAccess(homeDir, input.path)
+    if (access?.allowed) extraRoots.push(access.target)
     const preview = await readSafeFilePreview({
       filePath: input.path,
       homeDir,
@@ -306,6 +309,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       preview.exists &&
       orca.host.has('editor.open') &&
       (await findWorkspaceForFile(orca, preview.path)) !== null
+    if (access && !access.allowed) preview.error = 'Linked instructions. Allow the target in Profile > Instructions.'
     const whole = !preview.truncated && !preview.redacted
     return cleanJsonValue({ ...preview, canOpen, canEdit: whole && (await canEdit(homeDir, preview.path)) })
   })
@@ -335,10 +339,44 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('settings.load', async ({ cli }) => cleanJsonValue(await loadSettings(await home(), cli)))
 
+  // A profile transition and the edits it records must never interleave.
+  function mutate<T>(shownHome: string, work: (dir: string) => Promise<T>): Promise<T> {
+    return inTurn('hub edits', async () => {
+      const dir = await home(shownHome)
+      suppressWatcher()
+      try {
+        return await reportOverrides(() => work(dir))
+      } finally {
+        suppressWatcher()
+      }
+    })
+  }
+
+  orca.panels.handle('profiles.change', ({ home: shownHome, cli, shown, action }) =>
+    mutate(shownHome, async (dir) => {
+      const snap = await scan()
+      if (!samePath(snap.homeDir, dir)) throw new Error('Home changed. Refresh first.')
+      const warning = await changeProfile(snap, cli, shown, action)
+      const updated = await scan()
+      if (warning) updated.writeWarning = warning
+      return updated
+    })
+  )
+
+  orca.panels.handle('profiles.editor', async ({ home: shownHome, cli, shown }) => {
+    const snap = await scan()
+    if (!samePath(snap.homeDir, shownHome)) throw new Error('Home changed. Refresh first.')
+    return profileEditor(snap, cli, shown)
+  })
+
+  orca.panels.handle('profiles.export', async ({ home: shownHome, cli, shown }) =>
+    exportProfile(await home(shownHome), cli, shown)
+  )
+
   orca.panels.handle('settings.save', async ({ home: shownHome, cli, path: at, value, shown }) => {
-    suppressWatcher()
-    const settings = await saveSetting(await home(shownHome), cli, at, value, shown)
-    suppressWatcher()
+    const settings = await mutate(shownHome, (dir) =>
+      editWithProfile(dir, cli, scan, 'setting:' + at.join('.'), () => saveSetting(dir, cli, at, value, shown))
+    )
     orca.log(`${value === undefined ? 'Reset' : 'Changed'} ${cli} ${at.join('.')}`)
     return cleanJsonValue(settings)
   })
@@ -346,17 +384,22 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('settings.suggest', async ({ cli, id }) => cleanJsonValue(await suggestValues(await home(), cli, id)))
 
   orca.panels.handle('hub.switch', async ({ home: shownHome, ...target }) => {
-    suppressWatcher()
-    await saveSwitch(await home(shownHome), target)
-    suppressWatcher()
-    orca.log(`Set ${target.cli} ${target.kind} ${target.name} to ${target.value}`)
-    return scan()
+    return mutate(shownHome, async (dir) => {
+      let updated: HubSnapshot | undefined
+      await editWithProfile(dir, target.cli, scan, target, () => saveSwitch(dir, target), snap => { updated = snap })
+      orca.log(`Set ${target.cli} ${target.kind} ${target.name} to ${target.value}`)
+      if (!updated) return scan()
+      updated.profiles = await profileSummaries(dir)
+      return updated
+    })
   })
 
   orca.panels.handle('hub.saveFile', async ({ home: shownHome, path: file, before, after }) => {
-    suppressWatcher()
-    await saveText(await home(shownHome), file, before, after)
-    suppressWatcher()
+    await mutate(shownHome, async (dir) => {
+      const provider = await instructionProvider(dir, file)
+      const key = 'file:' + path.relative(dir, file).replaceAll('\\', '/')
+      return editWithProfile(dir, provider ?? 'shared', scan, key, () => saveText(dir, file, before, after))
+    })
     orca.log(`Saved ${file}`)
     return null
   })
@@ -462,17 +505,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.commands.register('skill-ops.refresh', async () => {
-    const snapshot = await scan()
-    orca.panels.post('hub.refreshed', { snapshot })
-    return `Refreshed Skill Ops (${snapshot.skillMatrix.length} custom skills, ${snapshot.bots.length} bots)`
+    orca.panels.post('hub.refreshed', {})
+    return 'Refreshed Skill Ops'
   })
 
   const settingsDisposable = orca.settings.onDidChange(() => {
     if (batchingSettings) return
-    scan().then(
-      (snapshot) => orca.panels.post('hub.refreshed', { snapshot }),
-      (error: unknown) => orca.log(`Refresh failed: ${error instanceof Error ? error.message : error}`)
-    )
+    orca.panels.post('hub.refreshed', {})
   })
   if (settingsDisposable && typeof settingsDisposable.dispose === 'function') {
     disposables.push(settingsDisposable)

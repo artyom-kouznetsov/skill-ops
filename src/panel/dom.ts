@@ -57,7 +57,7 @@ export function icon(name: IconName): SVGSVGElement {
   return svg
 }
 
-type Draft = HTMLInputElement | HTMLTextAreaElement
+type Draft = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement
 const drafts = new Map<Draft, string>()
 
 /** Remembers what a text box says now; until it says so again, its text counts as not saved. */

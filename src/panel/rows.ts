@@ -22,6 +22,7 @@ export function section(title: string, ...content: HTMLElement[]): HTMLElement {
 
 /** Names a control across redraws, so the keyboard focus can return to it. */
 function keyOf(change: Change): string {
+  if (change.kind === 'skill-mode') return JSON.stringify([change.kind, change.cli])
   return JSON.stringify(change.kind === 'setting' ? [change.cli, change.path] : change)
 }
 

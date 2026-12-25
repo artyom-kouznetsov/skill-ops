@@ -1,4 +1,5 @@
 // Reads and changes the person's own config file of each CLI.
+import { AsyncLocalStorage } from 'node:async_hooks'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import type { CliId, CliSettings, CliState, JsonValue, SettingProblem, Shown, SkillProviderId } from '../protocol.ts'
@@ -148,11 +149,24 @@ async function readCodex(call: CodexCall): Promise<Config> {
   return answer.layers?.find((l) => l.name.type === 'user' && !l.name.profile)?.config ?? {}
 }
 
+const writeStatus = new AsyncLocalStorage<{ overridden: boolean }>()
+
+export async function reportOverrides<T>(work: () => Promise<T>): Promise<T> {
+  const status = { overridden: false }
+  const result = await writeStatus.run(status, work)
+  if (status.overridden && result && typeof result === 'object') {
+    Object.assign(result, { writeWarning: 'Saved to Codex user settings. Another configuration overrides some changes.' })
+  }
+  return result
+}
+
 async function writeCodex(call: CodexCall, at: readonly string[], value: JsonValue | undefined): Promise<void> {
   const keyPath = at.map((key) => (/^[\w-]+$/.test(key) ? key : JSON.stringify(key))).join('.')
+  // overriddenMetadata describes a higher layer. The user layer was written
+  // successfully and must be recorded by the profile transaction for rollback.
   const answer = await call('config/value/write', { keyPath, value: value ?? null, mergeStrategy: 'replace' })
-  const overridden = (answer as { overriddenMetadata?: { message?: string } | null }).overriddenMetadata
-  if (overridden) throw new Error(`Saved, but another config overrides it. ${overridden.message ?? ''}`.trim())
+  const status = writeStatus.getStore()
+  if (status && (answer as { overriddenMetadata?: unknown })?.overriddenMetadata) status.overridden = true
 }
 
 // Both
@@ -271,11 +285,12 @@ export async function settingSecrets(homeDir: string, cli: CliId, id: string): P
  * The value to write, given what the file says now. Someone may have changed the setting since the
  * panel showed it: list items added or removed there are kept, and anything else is refused.
  */
-function nextValue(field: CatalogField, config: Config, value: JsonValue | undefined, shown: Shown | undefined): JsonValue | undefined {
+function nextValue(field: CatalogField, config: Config, value: JsonValue | undefined, shown: Shown | undefined, exact: boolean): JsonValue | undefined {
   const name = field.path.at(-1)
   const current = getIn(config, field.path)
   const found: Hidden = new Map()
   const visible = current === undefined ? undefined : hide(current, name, found)
+  if (exact && !sameValue(shown?.value, visible)) throw new Error('Settings changed. Refresh first.')
   let wanted = value
   const isWhole = field.kind === 'list' || field.kind === 'choices' || field.kind === 'json'
   if (shown && isWhole && !sameValue(shown.value, visible)) {
@@ -306,7 +321,8 @@ export function saveSetting(
   cli: CliId,
   at: string[],
   value: JsonValue | undefined,
-  shown?: Shown
+  shown?: Shown,
+  exact = false
 ): Promise<CliState> {
   return inTurn(`settings ${cli}`, async () => {
     const file = settingsFile(homeDir, cli)
@@ -314,7 +330,7 @@ export function saveSetting(
     const field = catalog.fields.find((f) => f.path.join('.') === at.join('.'))
     if (value !== undefined && !field) throw new Error(`${at.join('.')} is not a setting in this version`)
     // A key no version knows can only be removed.
-    const next = (config: Config) => (field ? nextValue(field, config, value, shown) : undefined)
+    const next = (config: Config) => (field ? nextValue(field, config, value, shown, exact) : undefined)
     if (cli === 'codex') {
       if (!installed) throw new Error('Codex is not installed')
       return withCodex(installed.path, path.dirname(file), async (call) => {

@@ -55,6 +55,7 @@ export interface SettingProblem {
 export type Shown = { value?: JsonValue }
 
 export interface CliState {
+  writeWarning?: string
   cli: CliId
   file: string
   /** null when the CLI is not found. */
@@ -207,7 +208,47 @@ export interface ProjectWorkspaceInfo {
   focused?: boolean
 }
 
+export type Activation = 'Name only' | 'Auto' | 'Disabled' | 'Manual' | 'Always' | 'Conditional' | 'Inherit'
+export type Rule = { mode: Activation; condition?: string }
+export type InstructionsMode = 'Inherit' | 'Append' | 'Replace'
+
+export interface ProfileEditor {
+  baseText: string
+  activationBlock: string
+  unavailable: boolean
+  links?: { file: string; target: string }[]
+  runtimeFiles?: { title: string; text: string }[]
+  conflict?: boolean
+  warning?: string
+  stamp: string
+  rules: { key: string; name: string; scope: string; rule: Rule; inherited: string }[]
+  mode: InstructionsMode
+  text: string
+  preview: string
+}
+
+export interface ProfileSummary {
+  error?: string
+  advanced?: boolean
+  active: string
+  names: string[]
+  overrides: { key: string; value?: string }[]
+  revision: string
+}
+
+export type ProfileAction =
+  | { kind: 'approve-link'; file: string; target: string }
+  | { kind: 'recover'; stamp: string }
+  | { kind: 'policies'; stamp: string; advanced: boolean; rules: Record<string, Rule> }
+  | { kind: 'instructions'; stamp: string; mode: InstructionsMode; text: string }
+  | { kind: 'create'; name: string; from: string; model?: string }
+  | { kind: 'activate' | 'rename' | 'delete'; name: string }
+  | { kind: 'inherit'; key: string }
+  | { kind: 'import'; name: string; text: string }
+
 export interface HubSnapshot {
+  writeWarning?: string
+  profiles?: Partial<Record<SkillProviderId, ProfileSummary>>
   scannedAt: number
   showOrcaBots: boolean
   visibility?: ProviderVisibility
@@ -258,6 +299,18 @@ export interface OpenInOrcaResult {
 
 declare module 'orca' {
   interface PluginRequests {
+    'profiles.change': {
+      input: { home: string; cli: SkillProviderId; shown: string; action: ProfileAction }
+      output: HubSnapshot
+    }
+    'profiles.editor': {
+      input: { home: string; cli: SkillProviderId; shown: string }
+      output: ProfileEditor
+    }
+    'profiles.export': {
+      input: { home: string; cli: SkillProviderId; shown: string }
+      output: string
+    }
     'hub.snapshot': { input?: { force?: boolean }; output: HubSnapshot }
     'hub.readFile': { input: { path: string; redact?: boolean }; output: FilePreviewResult }
     'hub.listSkillFiles': { input: { skillPath: string }; output: SkillFilesResult }
@@ -299,6 +352,6 @@ declare module 'orca' {
     'hub.setVisibility': { input: Partial<ProviderVisibility>; output: HubSnapshot }
   }
   interface PluginPanelEvents {
-    'hub.refreshed': { snapshot: HubSnapshot }
+    'hub.refreshed': Record<string, never>
   }
 }

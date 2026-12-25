@@ -71,7 +71,7 @@ header {
   gap: 2px;
   min-width: 0;
   overflow-x: auto;
-  scrollbar-width: none;
+  scrollbar-width: thin;
 }
 
 .tab {
@@ -246,6 +246,7 @@ button.row:hover {
 }
 
 .row-value {
+  max-width: 38%;
   flex: 0 1 auto;
   min-width: 0;
   margin-left: auto;
@@ -452,6 +453,7 @@ button.row:hover {
 }
 
 .runtime-note {
+  overflow-wrap: anywhere;
   margin: 0;
   padding: 0 12px 4px;
   color: var(--orca-muted-foreground);
@@ -793,4 +795,45 @@ pre.wrap {
   color: inherit;
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.profile-choice[aria-pressed='true'] {
+  color: var(--orca-foreground);
+  opacity: 1;
+}
+
+.profile-choice .row-title {
+  max-width: none;
+  flex: 1 1 auto;
+}
+
+@media (max-width: 340px) {
+  .tab { padding-inline: 5px; }
+  .row:has([role='switch']) .row-value { max-width: 24%; }
+}
+
+@media (max-width: 300px) {
+  .tabs {
+    scrollbar-width: auto;
+  }
+  .tabs::-webkit-scrollbar { height: 2px; }
+  .tabs::-webkit-scrollbar-thumb { background: var(--orca-border); }
+}
+
+.instruction-tabs {
+  display: flex;
+  padding: 3px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--orca-foreground) 6%, transparent);
+}
+.instruction-tabs button {
+  flex: 1;
+  padding: 5px;
+  border-radius: 6px;
+  color: var(--orca-muted-foreground);
+}
+.instruction-tabs button[aria-pressed='true'] {
+  background: var(--orca-background);
+  color: var(--orca-foreground);
+  box-shadow: 0 1px 3px #0001;
 }

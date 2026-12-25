@@ -61,6 +61,7 @@ const SECRET_PARAMETER = /^(auth|code|pass|sig|signature)$/i
 /** Secrets inside a longer text: URLs, command line flags and bearer tokens. */
 function hideInText(text: string, found: Hidden): string {
   return text
+    .replace(/\b(?:sk-|gh[pousr]_|github_pat_|AIza|xox[baprs]-|AKIA)[a-zA-Z0-9_-]{12,}/g, token => conceal(token, found))
     .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>]+/gi, (url) =>
       url
         .replace(/:\/\/([^/?#@]*)@/, (_, user: string) => `://${conceal(user, found)}@`)

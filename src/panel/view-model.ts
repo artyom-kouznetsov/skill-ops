@@ -18,6 +18,7 @@ import type {
 import type { IconName } from './dom.ts'
 
 export type Page =
+  | { kind: 'profiles'; title: string; provider: SkillProviderId; mode?: 'policies' | 'instructions' | 'create' | 'duplicate' | 'rename' | 'import' | 'export' }
   | { kind: 'file'; title: string; path: string; redact?: boolean }
   | { kind: 'skill'; title: string; skill: SkillItem }
   | { kind: 'folder'; title: string; nodes: SkillTreeNode[] }
@@ -32,6 +33,7 @@ export type Page =
 
 /** Where a control saves the picked value. */
 export type Change =
+  | { kind: 'skill-mode'; cli: SkillProviderId; shown: string }
   | { kind: 'setting'; cli: CliId; path: string[]; shown: Shown }
   | { kind: 'bot'; folder: string; field: 'model' | 'effort' }
   | {
@@ -293,7 +295,11 @@ export function scopeGroups(snapshot: HubSnapshot, id: ScopeId): Group[] {
   const scope = snapshot.scopes[id]
   if (!scope.exists) return []
   const isInstruction = (i: InstructionItem) => i.isMarkdown || i.category === 'rule'
-  const skills = scope.customSkills.map((s) => skillRow(s, skillReach(snapshot, s)))
+  const advanced = id !== 'shared' && snapshot.profiles?.[id]?.advanced
+  const skills = scope.customSkills.map((skill) => {
+    const source = skillReach(snapshot, skill)
+    return skillRow(skill, source === 'Shared only' ? undefined : source, !advanced && !sharedManaged(snapshot, skill))
+  })
   if (scope.systemSkills.length > 0) {
     const page: Page = { kind: 'built-in', title: 'Built-in', scope: id }
     skills.push({ icon: 'layers', title: 'Built-in', value: String(scope.systemSkills.length), page })
@@ -310,7 +316,7 @@ export function scopeGroups(snapshot: HubSnapshot, id: ScopeId): Group[] {
   for (const [projName, items] of projectMap.entries()) {
     projectSections.push([
       `Project · ${projName}`,
-      items.map((s) => skillRow(s, s.sourceLabel ?? `Project · ${projName}`))
+      items.map((s) => skillRow(s, s.sourceLabel ?? `Project · ${projName}`, !advanced))
     ])
   }
 
@@ -389,7 +395,7 @@ export function memoryFacts(text: string): string[] {
 export function builtInGroups(snapshot: HubSnapshot, scope: AgentScopeId): Group[] {
   const from = (s: SkillItem) =>
     s.origin === 'orca' ? 'Orca' : s.origin === 'cloud-synced' ? 'claude.ai' : 'Built-in'
-  return groups(['Skills', snapshot.scopes[scope].systemSkills.map((s) => skillRow(s, from(s)))])
+  return groups(['Skills', snapshot.scopes[scope].systemSkills.map((s) => skillRow(s, from(s), !advancedSkill(snapshot, s) && !sharedManaged(snapshot, s)))])
 }
 
 const CLAUDE_USES: Choice[] = [
@@ -413,13 +419,26 @@ function findLiveSkill(snapshot: HubSnapshot, opened: SkillItem): SkillItem {
   )
 }
 
+function sharedManaged(snapshot: HubSnapshot, skill: SkillItem) {
+  return skill.scope === 'shared' && skill.activation?.targets?.some(t => t.cli && snapshot.profiles?.[t.cli]?.advanced)
+}
+
+function advancedSkill(snapshot: HubSnapshot, skill: SkillItem) {
+  return skill.scope !== 'shared' && skill.scope !== 'bots' && snapshot.profiles?.[skill.scope]?.advanced
+}
+
 function skillUse(snapshot: HubSnapshot, opened: SkillItem): Row[] {
   const skill = findLiveSkill(snapshot, opened)
   const { scope } = skill
   if (scope === 'bots') return []
 
   const rows: Row[] = []
-  const mainControl = skillToggleControl(skill)
+  if (scope !== 'shared' && advancedSkill(snapshot,skill)) return [{
+    icon:'settings', title:'Activation',value:'Advanced',page:{kind:'profiles',provider:scope,mode:'policies',title:'Activation rules'}
+  }]
+  const managed = sharedManaged(snapshot, skill)
+  if (managed) rows.push({ icon: 'info', title: 'Enabled', value: 'Set per provider' })
+  const mainControl = managed ? undefined : skillToggleControl(skill)
   if (mainControl) {
     rows.push({
       icon: 'info',
@@ -449,7 +468,6 @@ function skillUse(snapshot: HubSnapshot, opened: SkillItem): Row[] {
       }
     })
   }
-
   if (skill.activation?.reason) {
     rows.push({ icon: 'info', title: 'Limitation', value: skill.activation.reason, hint: skill.activation.reason })
   }
@@ -461,6 +479,7 @@ function skillUse(snapshot: HubSnapshot, opened: SkillItem): Row[] {
 
 function skillTargetRows(snapshot: HubSnapshot, opened: SkillItem): Row[] {
   const skill = findLiveSkill(snapshot, opened)
+  if (advancedSkill(snapshot,skill)) return []
   const targets = visibleProviderTargets(snapshot, skill)
   if (targets.length === 0) return []
   if (targets.length <= 1 && skill.scope !== 'shared') return []
@@ -473,6 +492,10 @@ function skillTargetRows(snapshot: HubSnapshot, opened: SkillItem): Row[] {
   ]
 
   return targets.map((target): Row => {
+    if (target.cli && snapshot.profiles?.[target.cli]?.advanced) return {
+      icon: 'settings', title: target.label, value: 'Advanced',
+      page: { kind: 'profiles', provider: target.cli, mode: 'policies', title: 'Activation rules' }
+    }
     const control: Control = {
       kind: 'switch',
       on: target.state === 'on',
@@ -555,8 +578,11 @@ export function skillGroups(
     }
   })
 
+  const details = skillUse(snapshot, skill)
+  const source = skillReach(snapshot, skill)
+  if (source === 'Shared only') details.push({ icon: 'folder', title: 'Source', value: source })
   return groups(
-    ['Skill', skillUse(snapshot, skill)],
+    ['Skill', details],
     ['Providers', skillTargetRows(snapshot, skill)],
     ['Configured in', configRows],
     ['Available in', reach],
@@ -604,7 +630,7 @@ export function searchGroups(snapshot: HubSnapshot, query: string): Group[] {
               ...bot.docs.map((d) => ({ ...fileRow(d), value: bot.name })),
               ...bot.skills.map((s) => skillRow(s, bot.name))
             ])
-          : snapshot.scopes[id].systemSkills.map((s) => skillRow(s, 'Built-in'))
+          : snapshot.scopes[id].systemSkills.map((s) => skillRow(s, 'Built-in', !advancedSkill(snapshot, s) && !sharedManaged(snapshot, s)))
       const rows = [...listed.filter((r) => r.page?.kind !== 'built-in'), ...nested]
       return [SCOPE_LABELS[id], rows.filter(matches)]
     })

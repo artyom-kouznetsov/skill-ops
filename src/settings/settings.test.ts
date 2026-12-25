@@ -1,3 +1,4 @@
+import { changeProfile, editWithProfile, profileSummaries } from '../profiles.ts'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -309,4 +310,69 @@ test('says why a command failed', async () => {
   const { code, stderr } = await run(process.execPath, ['-e', 'console.error("no such model"); process.exit(3)'])
   assert.equal(code, 3)
   assert.equal(stderr.trim(), 'no such model')
+})
+
+test('Codex profiles apply optional models, inherit new defaults and reject unusable imports', async () => {
+  if (!(await installedCli('codex'))) return
+  const home = await makeHome({
+    '.codex/config.toml': '# keep\nmodel = "gpt-6-sol"\n[mcp_servers.example]\ncommand = "example"\n',
+    '.codex/skills/research/SKILL.md': '---\nname: research\ndescription: Test\n---\n'
+  })
+  const scan = () => scanLocalHub({ homeOverride: home, showOrcaBots: false, workspaces: [] })
+  const change = async (action: import('../protocol.ts').ProfileAction) => {
+    const shown = (await profileSummaries(home))!.codex!.revision
+    await changeProfile(await scan(), 'codex', shown, action)
+  }
+  const model = async () => (await loadSettings(home, 'codex')).values.model
+  await change({ kind: 'create', from: 'Default', name: 'ML', model: 'gpt-6.3-astra' })
+  assert.equal(await model(), 'gpt-6.3-astra')
+  await editWithProfile(home, 'codex', scan, { kind: 'mcp', name: 'example' }, () =>
+    saveSwitch(home, { cli: 'codex', kind: 'mcp', name: 'example', value: 'off' }))
+  const skill = (await scan()).scopes.codex.customSkills.find((s) => s.name === 'research')!
+  await editWithProfile(home, 'codex', scan, { kind: 'skill', name: skill.name }, () =>
+    saveSwitch(home, { cli: 'codex', kind: 'skill', name: skill.name, skillPath: skill.path, value: 'off' }))
+  await editWithProfile(home, 'codex', scan, 'setting:model_context_window', () =>
+    saveSetting(home, 'codex', ['model_context_window'], 200000))
+  await change({ kind: 'create', from: 'Default', name: 'SWE' })
+  assert.equal(await model(), 'gpt-6-sol')
+  assert.equal((await loadSettings(home, 'codex')).values.model_context_window, undefined)
+  assert.equal((await scan()).scopes.codex.extensions[0].enabled, true)
+  assert.equal((await scan()).scopes.codex.customSkills[0].activation?.state, 'on')
+  await change({ kind: 'activate', name: 'Default' })
+  await saveSetting(home, 'codex', ['model'], 'gpt-6.2-sol')
+  await change({ kind: 'activate', name: 'ML' })
+  assert.equal((await scan()).scopes.codex.extensions[0].enabled, false)
+  assert.equal((await loadSettings(home, 'codex')).values.model_context_window, 200000)
+  // Restore the model and server first, then reject the bad window and roll both back.
+  const text = JSON.stringify({ version: 1, cli: 'codex', values: {
+    'setting:model_context_window': { value: 1.5 }
+  } })
+  await assert.rejects(change({ kind: 'import', name: 'Broken', text }), /whole number/)
+  assert.equal((await profileSummaries(home))!.codex!.active, 'ML')
+  assert.equal((await scan()).scopes.codex.customSkills[0].activation?.state, 'off')
+  assert.equal(await model(), 'gpt-6.3-astra')
+  assert.equal((await scan()).scopes.codex.extensions[0].enabled, false)
+  await change({ kind: 'activate', name: 'SWE' })
+  assert.equal(await model(), 'gpt-6.2-sol')
+  assert.match(await fs.readFile(path.join(home, '.codex/config.toml'), 'utf8'), /# keep/)
+})
+
+test('a failed post-edit scan restores the previous file and leaves profile storage intact', async () => {
+  const home = await makeHome({ '.claude/CLAUDE.md': 'Original' })
+  const scan = () => scanLocalHub({ homeOverride: home, showOrcaBots: false, workspaces: [] })
+  const shown = (await profileSummaries(home))!.claude!.revision
+  await changeProfile(await scan(), 'claude', shown, { kind: 'create', name: 'One', from: 'Default' })
+  const revision = (await profileSummaries(home))!.claude!.revision
+  const file = path.join(home, '.claude/CLAUDE.md')
+  let edited = false
+  const unstable = async () => {
+    if (edited) throw new Error('Scan failed')
+    return scan()
+  }
+  await assert.rejects(editWithProfile(home, 'claude', unstable, 'file:.claude/CLAUDE.md', async () => {
+    await fs.writeFile(file, 'Changed')
+    edited = true
+  }), /Scan failed/)
+  assert.equal(await fs.readFile(file, 'utf8'), 'Original')
+  assert.equal((await profileSummaries(home))!.claude!.revision, revision)
 })

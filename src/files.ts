@@ -2,6 +2,9 @@
 import { createHash, randomUUID } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
+import { detectAgyRuntimeRoots } from './adapters/skills/agy.ts'
+import { dshHomeDir } from './adapters/skills/dsh.ts'
+import { resolveTargetPath, samePath } from './paths.ts'
 import { KNOWN_ORCA_SKILLS } from './adapters/scanner.ts'
 import { isBlockedSecretFile } from './adapters/sanitize.ts'
 
@@ -56,7 +59,13 @@ export function inTurn<T>(key: string, work: () => Promise<T>): Promise<T> {
  * Replaces `before` with `after`, unless the file says something else by now. The new text is
  * written beside the file and moved over it, so a running CLI never reads half a file.
  */
-export function replaceText(homeDir: string, group: string, file: string, before: string, after: string): Promise<void> {
+export function replaceText(
+  homeDir: string,
+  group: string,
+  file: string,
+  before: string,
+  after: string
+): Promise<void> {
   return inTurn(`write ${path.resolve(file).toLowerCase()}`, async () => {
     const unchanged = async () => {
       if ((await readText(file)) !== before) throw new Error('The file changed in the meantime. Open it again first.')
@@ -67,7 +76,7 @@ export function replaceText(homeDir: string, group: string, file: string, before
       () => 0o600
     )
     await backUp(homeDir, group, file, before)
-    await fs.mkdir(path.dirname(file), { recursive: true })
+    await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 })
     const draft = `${file}.${randomUUID().slice(0, 8)}.skill-ops.tmp`
     try {
       await fs.writeFile(draft, after, { mode, flag: 'wx' })
@@ -82,11 +91,63 @@ export function replaceText(homeDir: string, group: string, file: string, before
 
 // Text files that can be edited in the panel
 
-const INSTRUCTIONS = ['.claude/CLAUDE.md', '.codex/AGENTS.md', '.gemini/GEMINI.md', '.gemini/config/GEMINI.md']
+// Only recognized provider instruction paths can request a grant. A grant is
+// specific to both ends of a link and expires when the worker stops.
+const approvedLinks = new Map<string, string>()
+
+export async function instructionProvider(home: string, file: string) {
+  if (samePath(file, path.join(dshHomeDir(home), 'AGENTS.md'))) return 'dsh'
+  if (samePath(file, path.join(home, '.claude', 'CLAUDE.md'))) return 'claude'
+  if (['AGENTS.md', 'AGENTS.override.md'].some((name) => samePath(file, path.join(home, '.codex', name))))
+    return 'codex'
+  if (path.basename(file) === 'GEMINI.md') {
+    for (const root of await detectAgyRuntimeRoots(home)) {
+      if ([root.rootDir, root.configDir].some((dir) => samePath(file, path.join(dir, 'GEMINI.md')))) return 'agy'
+    }
+  }
+}
+
+export async function instructionAccess(home: string, file: string) {
+  if (!(await instructionProvider(home, file))) return
+  const source = path.resolve(file)
+  const info = await fs.lstat(source).catch(() => null)
+  const target = await resolveTargetPath(source)
+  if (!target.toLowerCase().endsWith('.md') || isBlockedSecretFile(target)) return
+  if (info) {
+    const stat = await fs.stat(source).catch(() => null)
+    if (!stat?.isFile()) return
+  }
+  const expected = path.resolve(await fs.realpath(home), path.relative(home, source))
+  const linked = !!info?.isSymbolicLink() || !samePath(target, expected)
+  const id = JSON.stringify([home, source])
+  return { id, target, allowed: !linked || approvedLinks.get(id) === target }
+}
+
+export async function approveInstruction(home: string, file: string, target: string) {
+  const access = await instructionAccess(home, file)
+  if (!access || access.target !== target) throw new Error('Link changed. Refresh first.')
+  approvedLinks.set(access.id, target)
+}
+
 /** Orca rewrites a bot's AGENTS.md, CLAUDE.md and bot.json, so of those only SOUL.md counts. */
 const OWN_TEXT = /^(\.codex\/rules\/[^/]+|\.orca\/bots\/[^/]+\/SOUL\.md)$/
-const SKILL = /^(?:\.(?:claude|codex|dsh|agents)|\.gemini(?:\/(?:config|antigravity-cli))?|\.orca\/bots\/[^/]+)\/skills\/([^/]+)\/(?:.+\/)?[^/]+$/
-const TEXT_TYPES = new Set(['.md', '.txt', '.json', '.yaml', '.yml', '.toml', '.py', '.js', '.mjs', '.ts', '.sh', '.ps1', '.rules'])
+const SKILL =
+  /^(?:\.(?:claude|codex|dsh|agents)|\.gemini(?:\/(?:config|antigravity-cli))?|\.orca\/bots\/[^/]+)\/skills\/([^/]+)\/(?:.+\/)?[^/]+$/
+const TEXT_TYPES = new Set([
+  '.md',
+  '.txt',
+  '.json',
+  '.yaml',
+  '.yml',
+  '.toml',
+  '.py',
+  '.js',
+  '.mjs',
+  '.ts',
+  '.sh',
+  '.ps1',
+  '.rules'
+])
 
 /** Skills Orca installs: the ones it lists in ~/.agents and the ones known by name. */
 export async function orcaSkillNames(homeDir: string): Promise<Set<string>> {
@@ -97,7 +158,7 @@ export async function orcaSkillNames(homeDir: string): Promise<Set<string>> {
 function isOwnText(homeDir: string, file: string, orcaSkills: Set<string>): boolean {
   const name = path.relative(homeDir, file).replace(/\\/g, '/')
   if (isBlockedSecretFile(file)) return false
-  if (INSTRUCTIONS.includes(name) || OWN_TEXT.test(name)) return true
+  if (OWN_TEXT.test(name)) return true
   const skill = SKILL.exec(name)?.[1]
   // Skills Orca installs or claude.ai syncs would be overwritten by their owner.
   return (
@@ -112,12 +173,14 @@ function isOwnText(homeDir: string, file: string, orcaSkills: Set<string>): bool
 /** Whether the person may edit this file here. A link is judged by where it leads. */
 export async function canEdit(homeDir: string, file: string): Promise<boolean> {
   const resolved = path.resolve(file)
-  const orcaSkills = await orcaSkillNames(homeDir)
-  if (!isOwnText(homeDir, resolved, orcaSkills)) return false
-  const folder = await fs.realpath(path.dirname(resolved)).catch(() => null)
-  if (!folder) return false
-  const real = await fs.realpath(resolved).catch(() => path.join(folder, path.basename(resolved)))
-  if (!isOwnText(await fs.realpath(homeDir), real, orcaSkills)) return false
+  const access = await instructionAccess(homeDir, resolved)
+  if (access && !access.allowed) return false
+  const real = access?.target ?? (await resolveTargetPath(resolved))
+  if (!access) {
+    const orcaSkills = await orcaSkillNames(homeDir)
+    if (!isOwnText(homeDir, resolved, orcaSkills) || !isOwnText(await fs.realpath(homeDir), real, orcaSkills))
+      return false
+  }
   return readText(real).then(
     () => true,
     () => false
@@ -125,13 +188,28 @@ export async function canEdit(homeDir: string, file: string): Promise<boolean> {
 }
 
 /** Saves edited text, keeping the file's own line endings and byte order mark. */
-export async function saveText(homeDir: string, file: string, before: string, after: string): Promise<void> {
+export async function saveText(
+  homeDir: string,
+  file: string,
+  before: string,
+  after: string,
+  expectedTarget?: string
+): Promise<void> {
   if (!(await canEdit(homeDir, file))) throw new Error('This file cannot be edited here')
-  const target = await fs.realpath(file).catch(() => path.resolve(file))
+  const access = await instructionAccess(homeDir, file)
+  const target = access?.target ?? (await fs.realpath(file).catch(() => path.resolve(file)))
+  if ((access && !access.allowed) || (expectedTarget && target !== expectedTarget))
+    throw new Error('Link changed. Refresh first.')
   const onDisk = await readText(target)
   const plain = (text: string) => text.replace(/^﻿/, '').replace(/\r\n/g, '\n')
   if (plain(onDisk) !== plain(before)) throw new Error('The file changed in the meantime. Open it again first.')
   const mark = onDisk.startsWith('﻿') ? '﻿' : ''
   const text = plain(after)
-  await replaceText(homeDir, 'files', target, onDisk, mark + (onDisk.includes('\r\n') ? text.replace(/\n/g, '\r\n') : text))
+  await replaceText(
+    homeDir,
+    'files',
+    target,
+    onDisk,
+    mark + (onDisk.includes('\r\n') ? text.replace(/\n/g, '\r\n') : text)
+  )
 }
