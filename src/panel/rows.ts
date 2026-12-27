@@ -22,7 +22,7 @@ export function section(title: string, ...content: HTMLElement[]): HTMLElement {
 
 /** Names a control across redraws, so the keyboard focus can return to it. */
 function keyOf(change: Change): string {
-  if (change.kind === 'skill-mode') return JSON.stringify([change.kind, change.cli])
+  if (change.kind === 'skill-mode' || change.kind === 'profile') return JSON.stringify([change.kind, change.cli])
   return JSON.stringify(change.kind === 'setting' ? [change.cli, change.path] : change)
 }
 
@@ -115,13 +115,13 @@ export function drawGroups(groups: Group[], emptyText: string, actions: Actions)
 }
 
 /** A row that does something hard to undo, so the first press only asks. */
-export function askFirst(label: string, question: string, run: () => void): HTMLElement {
+export function askFirst(label: string, question: string, run: () => void, style = ''): HTMLElement {
   let asked = false
   const onclick = () => {
     if (asked) return run()
     asked = true
     button.textContent = question
   }
-  const button = el('button', { className: 'row action', onclick }, label)
+  const button = el('button', { className: style ? 'row action ' + style : 'row action', onclick }, label)
   return button
 }

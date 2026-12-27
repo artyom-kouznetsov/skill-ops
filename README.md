@@ -17,7 +17,11 @@ An [Orca](https://orca.dev) sidebar panel for the global files, skill activation
 
 In Orca, open Settings → Plugins or run:
 
-```text
+```bash
+# macOS / Windows (and inside Orca terminals)
+orca plugin install artyom-kouznetsov/skill-ops
+
+# Linux (outside Orca, where `orca` is the GNOME screen reader)
 orca-ide plugin install artyom-kouznetsov/skill-ops
 ```
 
@@ -29,7 +33,7 @@ Tested on Linux Mint with Orca 1.4.312 (the upstream Agent Hub 0.6.0 base was al
 
 ## Profiles
 
-Open **Profile** on the Claude, Codex, AGY or DeepSeek tab. Choose **New profile**, enter a name and select **Create and activate**. The model is optional where the CLI offers model selection. DeepSeek profiles control skills and instructions.
+Open **Profile** on the Claude, Codex, AGY or DeepSeek tab. Choose **New profile**, enter a name and select **Create and activate**. Once you have more than one profile, you can switch directly from the **Profile** picker on the tab or press the row to manage profiles. The model is optional where the CLI offers model selection. DeepSeek profiles control skills and instructions.
 
 - **Default** uses your existing configuration. A new profile inherits it. Choose another profile under **Based on** to copy its overrides once.
 - Edit the active profile with the usual controls. Skill Ops remembers skill, plugin and Codex MCP switches, editable instruction files, and supported settings. Secrets, environment variables and raw provider collections stay global. Select an override twice to return it to Default.
@@ -39,7 +43,7 @@ Open **Profile** on the Claude, Codex, AGY or DeepSeek tab. Choose **New profile
 
 ### Skill mode and instructions
 
-Toggle **Skill mode** on the provider tab to switch immediately. In Advanced, open the chevron beside the switch to edit activation rules. **Simple** keeps the usual provider switches. On the first **Advanced** save, the editor starts with those switches. Each profile remembers its mode and keeps both sets separately. Switching to Simple restores its switches and removes generated rules. Model, effort, MCP, hooks and profile instructions are shared across modes. Version 2 exports retain Advanced rules even in Simple mode. Review conditions before sharing or importing. Inherit uses the destination provider’s Default. Older version 1 profiles open in Simple mode.
+Toggle **Skill mode** on the provider tab to switch immediately. In Advanced, each skill shows its active mode and can be edited directly inside its skill card, or in bulk via the chevron beside **Skill mode**. **Simple** keeps the usual provider switches. On the first **Advanced** save, the editor starts with those switches. Each profile remembers its mode and keeps both sets separately. Switching to Simple restores its switches and removes generated rules. Model, effort, MCP, hooks and profile instructions are shared across modes. Version 2 exports retain Advanced rules even in Simple mode. Review conditions before sharing or importing. Inherit uses the destination provider’s Default. Older version 1 profiles open in Simple mode.
 
 In Advanced choose Auto, Disabled, Manual, Always or Conditional. Enter one short condition for Conditional. Inherit follows Default's current mode. Hidden rules in Simple have no effect. Claude also supports Name only. Its Simple skill card exposes the native Invocation setting. Manual maps to Only when I ask. When a shared skill has an Advanced provider, open its card to change each provider separately. Other Manual rules, Always and Conditional are instructions for the agent, so compliance depends on the model. Skill files are unchanged. Hover a duplicate row to check its full target.
 
@@ -89,7 +93,8 @@ Claude Code, Codex and AGY each have an **All settings** page with every setting
 
 ## Development
 
-```powershell
+```bash
+# Use `orca-ide` instead of `orca` in an external Linux shell
 orca plugin types . --json                        # typings of the installed Orca
 npx -p typescript@5.9 tsc --noEmit -p .
 orca plugin test . --json

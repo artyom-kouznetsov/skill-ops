@@ -65,13 +65,32 @@ header {
   border-bottom: 1px solid var(--orca-border);
 }
 
+.provider-strip,
 .tabs {
   display: flex;
   flex: 1;
-  gap: 2px;
+  align-items: center;
   min-width: 0;
+}
+
+.provider-strip > button {
+  display: none;
+  width: 19px;
+}
+
+.provider-strip.overflowing > button {
+  display: flex;
+}
+
+.provider-strip > button:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.tabs {
+  gap: 2px;
   overflow-x: auto;
-  scrollbar-width: thin;
+  scrollbar-width: none;
 }
 
 .tab {
@@ -224,7 +243,11 @@ h2 {
   content: '';
 }
 
-button.row:hover {
+.row.first-shown::before {
+  display: none;
+}
+
+button.row:where(:hover) {
   background: color-mix(in srgb, var(--orca-accent) 60%, transparent);
 }
 
@@ -237,8 +260,8 @@ button.row:hover {
 }
 
 .row-title {
-  flex: 1 0 auto;
-  max-width: 70%;
+  flex: 1 1 0;
+  min-width: 0;
   overflow: hidden;
   font-weight: 500;
   text-overflow: ellipsis;
@@ -467,7 +490,7 @@ button.row:hover {
   flex: 0 1 auto;
   align-items: center;
   min-width: 0;
-  max-width: 50%;
+  max-width: 60%;
 }
 
 .select select {
@@ -528,6 +551,10 @@ button.row:hover {
 
 .late:empty {
   display: none;
+}
+
+.row:has(> input:not([type='checkbox'])) .row-title {
+  flex: 0 0 auto;
 }
 
 .row input:not([type='checkbox']),
@@ -809,15 +836,34 @@ pre.wrap {
 
 @media (max-width: 340px) {
   .tab { padding-inline: 5px; }
-  .row:has([role='switch']) .row-value { max-width: 24%; }
+  .row:has([role='switch']) .row-value { max-width: 36%; }
 }
 
-@media (max-width: 300px) {
-  .tabs {
-    scrollbar-width: auto;
+.row.primary-action {
+  justify-content: center;
+  color: var(--orca-background);
+  background: var(--orca-foreground);
+  font-weight: 600;
+}
+
+.row.primary-action:hover { opacity: 0.87; }
+
+.row.recovery-action {
+  color: var(--orca-destructive);
+  background: color-mix(in srgb, var(--orca-destructive) 8%, transparent);
+}
+
+@media (max-width: 360px) {
+  .row:has(> input.condition) {
+    flex-wrap: wrap;
+    gap: 4px;
+    padding-block: 8px;
   }
-  .tabs::-webkit-scrollbar { height: 2px; }
-  .tabs::-webkit-scrollbar-thumb { background: var(--orca-border); }
+
+  .row input.condition:not([type='checkbox']) {
+    flex-basis: 100%;
+    min-height: 26px;
+  }
 }
 
 .instruction-tabs {

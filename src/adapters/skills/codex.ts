@@ -378,7 +378,7 @@ export async function evaluateCodexSkillActivation(
   return {
     state,
     configPaths: [configFile],
-    reloadHint: 'Changes write [[skills.config]] in ~/.codex/config.toml and apply to new Codex sessions.',
+    reloadHint: 'Changes write [[skills.config]] in ' + configFile + ' and apply to new Codex sessions.',
     targets
   }
 }

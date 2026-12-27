@@ -70,6 +70,10 @@ export function hasDrafts(): boolean {
   return Array.from(drafts).some(([box, saved]) => box.isConnected && box.value !== saved)
 }
 
+export function clearDrafts(): void {
+  drafts.clear()
+}
+
 /** A hidden value as the worker writes it: stars and a tag. */
 const SECRET = /(\*{8}[0-9a-f]{6})/
 

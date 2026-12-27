@@ -3,7 +3,16 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import { composeInstructions } from './instructions.ts'
-import { builtInGroups, isScopeVisible, scopeGroups, searchGroups, skillGroups, visibleScopes, type Group } from './panel/view-model.ts'
+import {
+  builtInGroups,
+  isScopeVisible,
+  profileControlRows,
+  scopeGroups,
+  searchGroups,
+  skillGroups,
+  visibleScopes,
+  type Group
+} from './panel/view-model.ts'
 import * as main from './worker.ts'
 
 const tempDirs: string[] = []
@@ -150,6 +159,63 @@ test('scans all scopes, builds skill matrix, redacts secrets, and lists skill fi
 })
 
 /** One line per row, the way the panel reads. */
+test('Claude plugin skills use their namespace and only follow enabled installs inside the plugin directory', async () => {
+  const home = await makeFixtureHome()
+  const plugins = path.join(home, '.claude/plugins')
+  const installPath = path.join(plugins, 'cache/demo/tools/1')
+  const dir = path.join(installPath, 'skills/clear-writing')
+  await fs.mkdir(dir, { recursive: true })
+  await fs.writeFile(path.join(dir, 'SKILL.md'), '# Plugin skill')
+  await fs.writeFile(path.join(plugins, 'installed_plugins.json'), JSON.stringify({
+    plugins: {
+      'tools@demo': [{ installPath }],
+      'outside@demo': [{ installPath: path.join(home, '.claude') }]
+    }
+  }))
+  const settings = path.join(home, '.claude/settings.json')
+  await fs.writeFile(settings, JSON.stringify({ enabledPlugins: { 'tools@demo': true } }))
+  const worker = await mountWorker(main, { host: mockHost({ settings: { homeOverride: home } }) })
+  const snap = await worker.request('hub.snapshot')
+  const name = 'tools:clear-writing'
+  const skills = snap.scopes.claude.customSkills
+  assert.deepEqual(skills.map((s) => s.name), ['clear-writing', name])
+  assert.equal(skills[1].sourceLabel, 'Plugin · tools')
+  assert.ok(lines(searchGroups(snap, 'clear-writing')).some((line) => line.includes(name)))
+  await worker.request('hub.switch', { home, cli: 'claude', kind: 'skill', name, value: 'off' })
+  assert.deepEqual(JSON.parse(await fs.readFile(settings, 'utf8')).skillOverrides, { [name]: 'off' })
+  const off = await worker.request('hub.switch', {
+    home, cli: 'claude', kind: 'plugin', name: 'tools@demo', value: 'off'
+  })
+  assert.deepEqual(off.scopes.claude.customSkills.map((s) => s.name), ['clear-writing'])
+  await worker.deactivate()
+})
+
+test('shared links do not add a Claude source in other tabs, and settings use the selected home', async () => {
+  const home = await makeFixtureHome()
+  const shared = path.join(home, '.agents/skills/shared-test')
+  await fs.mkdir(shared, { recursive: true })
+  await fs.writeFile(path.join(shared, 'SKILL.md'), '# Shared test')
+  await fs.symlink(shared, path.join(home, '.claude/skills/shared-test'), 'junction')
+  await fs.mkdir(path.join(home, '.dsh'))
+  const settings = path.join(home, '.gemini/antigravity-cli/settings.json')
+  await fs.mkdir(path.dirname(settings), { recursive: true })
+  await fs.writeFile(settings, '{"apiKey":"never-render-this"}')
+  const worker = await mountWorker(main, { host: mockHost({ settings: { homeOverride: home } }) })
+  const snap = await worker.request('hub.snapshot')
+  for (const id of ['agy', 'dsh', 'shared'] as const) {
+    assert.ok(lines(scopeGroups(snap, id)).includes('  shared-test'))
+  }
+  assert.ok(!lines(searchGroups(snap, 'shared-test')).some((line) => line.includes('Claude, Shared')))
+  const item = snap.scopes.shared.customSkills.find((s) => s.name === 'shared-test')!
+  assert.ok(lines(skillGroups(snap, item, [])).includes('  Claude Linked'))
+  assert.ok(snap.scopes.dsh.runtimeNote?.includes(path.join(home, '.dsh/cordis.patch.yml')))
+  const row = scopeGroups(snap, 'agy').find((g) => g.title === 'Config')?.rows.find((r) => r.title === 'settings.json')
+  assert.ok(row?.page?.kind === 'file' && row.page.path === settings && row.page.redact)
+  const preview = await worker.request('hub.readFile', { path: settings, redact: true })
+  assert.ok(!JSON.stringify(preview).includes('never-render-this'))
+  await worker.deactivate()
+})
+
 function lines(groups: Group[]): string[] {
   return groups.flatMap((g) => [
     g.title,
@@ -731,7 +797,7 @@ test('a corrupt provider is isolated, Append resets cleanly and secret condition
   await fs.writeFile(path.join(home, '.skill-ops/profiles/dsh.json'), '{')
   const { worker, change, editor, mode } = await profileFixture(home)
   const snap = await change({ kind: 'create', name: 'Writer', from: 'Default' })
-  assert.ok(snap.profiles!.dsh!.error)
+  assert.ok(snap.profiles!.dsh!.error?.includes(path.join(home, '.skill-ops/profiles/dsh.json')))
   await assert.rejects(mode(true, { 'skill:clear-writing': { mode: 'Conditional', condition: 'Use sk-' + 'x'.repeat(30) } }))
   const updated = await change({ kind: 'instructions', stamp: (await editor()).stamp, mode: 'Append', text: 'Extra' })
   assert.equal(await fs.readFile(file, 'utf8'), '\uFEFFBase\r\n\r\nExtra\r\n')
@@ -973,6 +1039,11 @@ test('removing an isolated AGY home allows deleting the active profile without r
   await fs.rm(root, { recursive: true })
   await change({ kind: 'delete', name: 'Temp' })
   await assert.rejects(fs.stat(root))
+  // Secondary AGY GEMINI.md that is unreadable/not a regular file marks editor unavailable
+  await fs.mkdir(path.join(root, 'GEMINI.md'), { recursive: true })
+  const broken = await editor()
+  assert.equal(broken.unavailable, true)
+  assert.match(broken.warning ?? '', /Cannot edit/)
   await worker.deactivate()
 })
 
@@ -1010,5 +1081,103 @@ test('obsolete settings are skipped on activation and Claude invocation override
   assert.match(result.writeWarning!, /removedOption/)
   assert.ok(result.profiles!.claude!.overrides.some((o) => o.key === 'setting:removedOption'))
   await change({ kind: 'delete', name: 'Old' })
+  await worker.deactivate()
+})
+
+test('Advanced lists show effective skill modes, mute Disabled, detect Mixed copies, and route Shared targets to single skill', async () => {
+  const home = await makeFixtureHome()
+  await fs.mkdir(path.join(home, '.codex/skills/dup-skill'), { recursive: true })
+  await fs.writeFile(
+    path.join(home, '.codex/skills/dup-skill/SKILL.md'),
+    '---\nname: dup-skill\ndescription: codex copy\n---\n'
+  )
+  await fs.mkdir(path.join(home, '.agents/skills/dup-skill'), { recursive: true })
+  await fs.writeFile(
+    path.join(home, '.agents/skills/dup-skill/SKILL.md'),
+    '---\nname: dup-skill\ndescription: shared copy\n---\n'
+  )
+  await fs.mkdir(path.join(home, '.agents/skills/only-shared'), { recursive: true })
+  await fs.writeFile(
+    path.join(home, '.agents/skills/only-shared/SKILL.md'),
+    '---\nname: only-shared\ndescription: shared skill\n---\n'
+  )
+
+  const { worker, mode, editor, change } = await profileFixture(home, 'codex')
+  const allRules = (await editor()).rules
+  const sharedRule = allRules.find((r) => r.name === 'only-shared')!
+  const dupCodex = allRules.find((r) => r.name === 'dup-skill' && r.key.includes('.codex'))!
+  const dupAgents = allRules.find((r) => r.name === 'dup-skill' && r.key.includes('.agents'))!
+  const builtInRule = allRules.find((r) => r.name === 'orca-cli')!
+  assert.ok(sharedRule && dupCodex && dupAgents && builtInRule)
+
+  const snap = await mode(true, {
+    [sharedRule.key]: { mode: 'Disabled' },
+    [dupCodex.key]: { mode: 'Disabled' },
+    [dupAgents.key]: { mode: 'Always' },
+    [builtInRule.key]: { mode: 'Manual' }
+  })
+
+  // Main Codex skill list shows effective Advanced modes and mutes Disabled
+  const codexRows = scopeGroups(snap, 'codex').flatMap((g) => g.rows)
+  const sharedRow = codexRows.find((r) => r.title === 'only-shared')!
+  const dupRow = codexRows.find((r) => r.title === 'dup-skill')!
+  assert.equal(sharedRow.value, 'Disabled')
+  assert.equal(sharedRow.muted, true)
+  assert.equal(sharedRow.control, undefined)
+  assert.equal(dupRow.value, 'Mixed')
+  assert.equal(dupRow.muted, false)
+
+  // Built-in list and Search show effective Advanced modes
+  const builtInRow = builtInGroups(snap, 'codex').flatMap((g) => g.rows).find((r) => r.title === 'orca-cli')!
+  assert.equal(builtInRow.value, 'Manual')
+  const searchRow = searchGroups(snap, 'only-shared').find((g) => g.title === 'Codex')?.rows[0]
+  assert.equal(searchRow?.value, 'Disabled')
+  assert.equal(searchRow?.muted, true)
+
+  // Skill card in Advanced mode omits the old full-list Activation redirect row
+  const codexSkill = snap.scopes.codex.customSkills.find((s) => s.name === 'only-shared')!
+  const cardRows = skillGroups(snap, codexSkill, []).flatMap((g) => g.rows)
+  assert.ok(!cardRows.some((r) => r.title === 'Activation' && r.page?.kind === 'profiles'))
+
+  // Shared skill card shows the actual Advanced mode per provider and opens filtered single-skill rules
+  const sharedItem = snap.scopes.shared.customSkills.find((s) => s.name === 'only-shared')!
+  const providerRows = skillGroups(snap, sharedItem, []).find((g) => g.title === 'Providers')!.rows
+  const codexProvider = providerRows.find((r) => r.page?.kind === 'profiles' && r.page.provider === 'codex')!
+  assert.equal(codexProvider.value, 'Disabled')
+  assert.equal(codexProvider.muted, true)
+  assert.equal(codexProvider.page?.kind, 'profiles')
+  if (codexProvider.page?.kind === 'profiles') {
+    assert.equal(codexProvider.page.skill, 'only-shared')
+    assert.deepEqual(codexProvider.page.keys, [sharedRule.key])
+  }
+
+  // Named profile inheriting Disabled from Default also displays effective Disabled mode
+  await change({ kind: 'create', name: 'Review', from: 'Default' })
+  const inherited = await mode(true, { [sharedRule.key]: { mode: 'Inherit' } })
+  const inheritedRow = scopeGroups(inherited, 'codex').flatMap((g) => g.rows).find((r) => r.title === 'only-shared')!
+  assert.equal(inheritedRow.value, 'Disabled')
+  assert.equal(inheritedRow.muted, true)
+
+  // Multiple profiles expose inline Profile select picker with active profile selected
+  const headerRows = profileControlRows(inherited.profiles!.codex!, 'codex')
+  assert.equal(headerRows[0].control?.kind, 'select')
+  if (headerRows[0].control?.kind === 'select') {
+    assert.deepEqual(
+      headerRows[0].control.choices.map((c) => c.value),
+      ['Default', 'Review']
+    )
+    assert.equal(headerRows[0].control.selected, 1)
+  }
+
+  // Returning to Simple clears skillModes and restores switches
+  const backToSimple = await mode(false)
+  assert.equal(backToSimple.profiles!.codex!.skillModes, undefined)
+  const simpleRow = scopeGroups(backToSimple, 'codex').flatMap((g) => g.rows).find((r) => r.title === 'only-shared')!
+  assert.equal(simpleRow.control?.kind, 'switch')
+
+  // Deleting the named profile returns the Profile row to a plain Default row
+  const afterDelete = await change({ kind: 'delete', name: 'Review' })
+  assert.equal(profileControlRows(afterDelete.profiles!.codex!, 'codex')[0].control, undefined)
+
   await worker.deactivate()
 })

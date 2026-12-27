@@ -99,6 +99,7 @@ export interface SkillProviderTarget {
   state: 'on' | 'off' | 'unsupported'
   configPath?: string
   skillPath?: string
+  ruleKey?: string
   reason?: string
   reloadHint?: string
 }
@@ -233,6 +234,8 @@ export interface ProfileSummary {
   active: string
   names: string[]
   overrides: { key: string; value?: string }[]
+  /** Effective Advanced mode per skill rule key when `advanced` is true. */
+  skillModes?: Record<string, string>
   revision: string
 }
 

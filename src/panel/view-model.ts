@@ -8,6 +8,7 @@ import type {
   HubSnapshot,
   InstructionItem,
   JsonValue,
+  ProfileSummary,
   ScopeId,
   Shown,
   SkillItem,
@@ -18,7 +19,14 @@ import type {
 import type { IconName } from './dom.ts'
 
 export type Page =
-  | { kind: 'profiles'; title: string; provider: SkillProviderId; mode?: 'policies' | 'instructions' | 'create' | 'duplicate' | 'rename' | 'import' | 'export' }
+  | {
+      kind: 'profiles'
+      title: string
+      provider: SkillProviderId
+      mode?: 'policies' | 'instructions' | 'create' | 'duplicate' | 'rename' | 'import' | 'export'
+      skill?: string
+      keys?: string[]
+    }
   | { kind: 'file'; title: string; path: string; redact?: boolean }
   | { kind: 'skill'; title: string; skill: SkillItem }
   | { kind: 'folder'; title: string; nodes: SkillTreeNode[] }
@@ -33,6 +41,7 @@ export type Page =
 
 /** Where a control saves the picked value. */
 export type Change =
+  | { kind: 'profile'; cli: SkillProviderId; shown: string }
   | { kind: 'skill-mode'; cli: SkillProviderId; shown: string }
   | { kind: 'setting'; cli: CliId; path: string[]; shown: Shown }
   | { kind: 'bot'; folder: string; field: 'model' | 'effort' }
@@ -270,6 +279,8 @@ function skillReach(snapshot: HubSnapshot, skill: SkillItem): string {
     ? AGENT_SCOPES.filter(
         (scope) =>
           row[scope] !== 'missing' &&
+          !(row.shared !== 'missing' && row[scope] === 'linked' &&
+            snapshot.scopes[scope].customSkills.some((s) => s.name === skill.name && s.origin === 'linked-shared')) &&
           (scope === 'shared' ? isScopeVisible(snapshot, 'shared') || visibleProviders.length > 0 : isScopeVisible(snapshot, scope))
       )
     : []
@@ -285,6 +296,43 @@ function skillReach(snapshot: HubSnapshot, skill: SkillItem): string {
   return scopes.map((s) => SCOPE_LABELS[s]).join(', ')
 }
 
+export function profileControlRows(profile: ProfileSummary, scope: SkillProviderId): Row[] {
+  const advanced = !!profile.advanced
+  const page: Page = { kind: 'profiles', title: 'Profiles', provider: scope }
+  const profileRow: Row =
+    profile.names.length > 1
+      ? {
+          icon: 'layers',
+          title: 'Profile',
+          page,
+          control: {
+            kind: 'select',
+            selected: Math.max(0, profile.names.indexOf(profile.active)),
+            choices: profile.names.map((name) => ({ label: name, value: name })),
+            change: { kind: 'profile', cli: scope, shown: profile.revision }
+          }
+        }
+      : { icon: 'layers', title: 'Profile', value: profile.active, page }
+
+  const modeRow: Row = {
+    icon: 'settings',
+    title: 'Skill mode',
+    value: advanced ? 'Advanced' : 'Simple',
+    control: {
+      kind: 'switch',
+      on: advanced,
+      reason: advanced ? 'Switch to Simple' : 'Switch to Advanced',
+      choices: [
+        { label: 'Advanced', value: true },
+        { label: 'Simple', value: false }
+      ],
+      change: { kind: 'skill-mode', cli: scope, shown: profile.revision }
+    },
+    page: advanced ? { kind: 'profiles', title: 'Activation rules', mode: 'policies', provider: scope } : undefined
+  }
+  return [profileRow, modeRow]
+}
+
 export function scopeGroups(snapshot: HubSnapshot, id: ScopeId): Group[] {
   if (id === 'bots') {
     return groups(
@@ -295,10 +343,9 @@ export function scopeGroups(snapshot: HubSnapshot, id: ScopeId): Group[] {
   const scope = snapshot.scopes[id]
   if (!scope.exists) return []
   const isInstruction = (i: InstructionItem) => i.isMarkdown || i.category === 'rule'
-  const advanced = id !== 'shared' && snapshot.profiles?.[id]?.advanced
   const skills = scope.customSkills.map((skill) => {
     const source = skillReach(snapshot, skill)
-    return skillRow(skill, source === 'Shared only' ? undefined : source, !advanced && !sharedManaged(snapshot, skill))
+    return skillListRow(snapshot, skill, source === 'Shared only' ? undefined : source)
   })
   if (scope.systemSkills.length > 0) {
     const page: Page = { kind: 'built-in', title: 'Built-in', scope: id }
@@ -316,7 +363,7 @@ export function scopeGroups(snapshot: HubSnapshot, id: ScopeId): Group[] {
   for (const [projName, items] of projectMap.entries()) {
     projectSections.push([
       `Project · ${projName}`,
-      items.map((s) => skillRow(s, s.sourceLabel ?? `Project · ${projName}`, !advanced))
+      items.map((s) => skillListRow(snapshot, s, s.sourceLabel ?? `Project · ${projName}`))
     ])
   }
 
@@ -395,7 +442,7 @@ export function memoryFacts(text: string): string[] {
 export function builtInGroups(snapshot: HubSnapshot, scope: AgentScopeId): Group[] {
   const from = (s: SkillItem) =>
     s.origin === 'orca' ? 'Orca' : s.origin === 'cloud-synced' ? 'claude.ai' : 'Built-in'
-  return groups(['Skills', snapshot.scopes[scope].systemSkills.map((s) => skillRow(s, from(s), !advancedSkill(snapshot, s) && !sharedManaged(snapshot, s)))])
+  return groups(['Skills', snapshot.scopes[scope].systemSkills.map((s) => skillListRow(snapshot, s, from(s)))])
 }
 
 const CLAUDE_USES: Choice[] = [
@@ -405,7 +452,7 @@ const CLAUDE_USES: Choice[] = [
   { label: 'Off', value: 'off' }
 ]
 
-function findLiveSkill(snapshot: HubSnapshot, opened: SkillItem): SkillItem {
+export function findLiveSkill(snapshot: HubSnapshot, opened: SkillItem): SkillItem {
   if (opened.scope === 'bots') {
     for (const bot of snapshot.bots) {
       const hit = bot.skills.find((s) => s.id === opened.id)
@@ -427,15 +474,50 @@ function advancedSkill(snapshot: HubSnapshot, skill: SkillItem) {
   return skill.scope !== 'shared' && skill.scope !== 'bots' && snapshot.profiles?.[skill.scope]?.advanced
 }
 
+function advancedSkillMode(snapshot: HubSnapshot, skill: SkillItem): string | undefined {
+  if (!advancedSkill(snapshot, skill) || skill.activation?.state === 'unsupported') return undefined
+  const modes = snapshot.profiles?.[skill.scope as SkillProviderId]?.skillModes
+  if (!modes) return undefined
+  const found = new Set<string>()
+  for (const target of skill.activation?.targets ?? []) {
+    if (target.state === 'unsupported') continue
+    const mode = target.ruleKey ? modes[target.ruleKey] : undefined
+    if (mode) found.add(mode)
+  }
+  if (found.size === 0) return undefined
+  return found.size === 1 ? [...found][0] : 'Mixed'
+}
+
+function skillListRow(snapshot: HubSnapshot, skill: SkillItem, fallbackValue?: string): Row {
+  if (advancedSkill(snapshot, skill)) {
+    if (skill.activation?.state === 'unsupported') return skillRow(skill, fallbackValue, true)
+    const mode = advancedSkillMode(snapshot, skill)
+    const row = skillRow(skill, mode ?? fallbackValue, false)
+    if (mode) row.muted = mode === 'Disabled'
+    return row
+  }
+  return skillRow(skill, fallbackValue, !sharedManaged(snapshot, skill))
+}
+
 function skillUse(snapshot: HubSnapshot, opened: SkillItem): Row[] {
   const skill = findLiveSkill(snapshot, opened)
   const { scope } = skill
   if (scope === 'bots') return []
 
   const rows: Row[] = []
-  if (scope !== 'shared' && advancedSkill(snapshot,skill)) return [{
-    icon:'settings', title:'Activation',value:'Advanced',page:{kind:'profiles',provider:scope,mode:'policies',title:'Activation rules'}
-  }]
+  if (scope !== 'shared' && advancedSkill(snapshot, skill)) {
+    if (skill.activation?.state === 'unsupported') {
+      const lock = skillToggleControl(skill)
+      if (lock) rows.push({ icon: 'info', title: 'Enabled', control: lock })
+    }
+    if (skill.activation?.reason) {
+      rows.push({ icon: 'info', title: 'Limitation', value: skill.activation.reason, hint: skill.activation.reason })
+    }
+    if (skill.activation?.reloadHint) {
+      rows.push({ icon: 'refresh', title: 'Session reload', value: skill.activation.reloadHint, hint: skill.activation.reloadHint })
+    }
+    return rows
+  }
   const managed = sharedManaged(snapshot, skill)
   if (managed) rows.push({ icon: 'info', title: 'Enabled', value: 'Set per provider' })
   const mainControl = managed ? undefined : skillToggleControl(skill)
@@ -492,9 +574,22 @@ function skillTargetRows(snapshot: HubSnapshot, opened: SkillItem): Row[] {
   ]
 
   return targets.map((target): Row => {
-    if (target.cli && snapshot.profiles?.[target.cli]?.advanced) return {
-      icon: 'settings', title: target.label, value: 'Advanced',
-      page: { kind: 'profiles', provider: target.cli, mode: 'policies', title: 'Activation rules' }
+    if (target.state !== 'unsupported' && target.cli && snapshot.profiles?.[target.cli]?.advanced) {
+      const mode = (target.ruleKey && snapshot.profiles[target.cli]?.skillModes?.[target.ruleKey]) || 'Advanced'
+      return {
+        icon: 'settings',
+        title: target.label,
+        value: mode,
+        muted: mode === 'Disabled',
+        page: {
+          kind: 'profiles',
+          provider: target.cli,
+          mode: 'policies',
+          title: target.label,
+          skill: skill.name,
+          ...(target.ruleKey ? { keys: [target.ruleKey] } : {})
+        }
+      }
     }
     const control: Control = {
       kind: 'switch',
@@ -630,7 +725,7 @@ export function searchGroups(snapshot: HubSnapshot, query: string): Group[] {
               ...bot.docs.map((d) => ({ ...fileRow(d), value: bot.name })),
               ...bot.skills.map((s) => skillRow(s, bot.name))
             ])
-          : snapshot.scopes[id].systemSkills.map((s) => skillRow(s, 'Built-in', !advancedSkill(snapshot, s) && !sharedManaged(snapshot, s)))
+          : snapshot.scopes[id].systemSkills.map((s) => skillListRow(snapshot, s, 'Built-in'))
       const rows = [...listed.filter((r) => r.page?.kind !== 'built-in'), ...nested]
       return [SCOPE_LABELS[id], rows.filter(matches)]
     })

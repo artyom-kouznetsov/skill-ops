@@ -58,9 +58,9 @@ export async function evaluateClaudeSkillActivation(
     if (overridingFile) {
       const rel = path.relative(options.projectPath, overridingFile).replace(/\\/g, '/')
       if (state === 'off') {
-        reason = `Disabled in project ${rel}; global ~/.claude/settings.json cannot override it.`
+        reason = `Disabled in project ${rel}; global ${globalFile} cannot override it.`
       } else if (globalMode === 'off') {
-        reason = `Enabled in project ${rel}, overriding global ~/.claude/settings.json.`
+        reason = `Enabled in project ${rel}, overriding global ${globalFile}.`
       }
     }
     const configPaths = overridingFile ? [globalFile, overridingFile] : [globalFile]
@@ -72,7 +72,7 @@ export async function evaluateClaudeSkillActivation(
       configPath: globalFile,
       ...(options.skillPath ? { skillPath: options.skillPath } : {}),
       ...(reason ? { reason } : {}),
-      reloadHint: 'Writes skillOverrides in ~/.claude/settings.json (by skill name); applies to new Claude sessions.'
+      reloadHint: 'Writes skillOverrides in ' + globalFile + ' (by skill name); applies to new Claude sessions.'
     }
     return {
       ...(effective ? { use: effective } : {}),
@@ -80,7 +80,7 @@ export async function evaluateClaudeSkillActivation(
         state,
         configPaths,
         ...(reason ? { reason } : {}),
-        reloadHint: 'Writes skillOverrides in ~/.claude/settings.json (by skill name); applies to new Claude sessions.',
+        reloadHint: 'Writes skillOverrides in ' + globalFile + ' (by skill name); applies to new Claude sessions.',
         targets: [target]
       }
     }
@@ -92,7 +92,7 @@ export async function evaluateClaudeSkillActivation(
     activation: {
       state,
       configPaths: [globalFile],
-      reloadHint: 'Writes skillOverrides in ~/.claude/settings.json (by skill name); applies to new Claude sessions.',
+      reloadHint: 'Writes skillOverrides in ' + globalFile + ' (by skill name); applies to new Claude sessions.',
       targets: [
         {
           id: 'claude-global',

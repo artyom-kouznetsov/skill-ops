@@ -347,7 +347,7 @@ export function evaluateDshSkillActivation(
     ...(config.profilePatchExists ? [config.profilePatchPath] : [])
   ]
   const reloadHint =
-    'Writes excludedSkills for tool-skill in ~/.dsh/cordis.patch.yml; applies to new DeepSeek Harness sessions.'
+    'Writes excludedSkills for tool-skill in ' + config.homePatchPath + '; applies to new DeepSeek Harness sessions.'
 
   const unsupported = (reason: string): SkillActivation => ({
     state: 'unsupported',

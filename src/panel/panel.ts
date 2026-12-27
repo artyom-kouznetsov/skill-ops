@@ -6,15 +6,17 @@ import type {
   HubSnapshot,
   JsonValue,
   ProfileAction,
+  ProfileEditor,
   ProviderVisibility,
   ScopeId,
-  SettingField
+  SettingField,
+  SkillProviderId
 } from '../protocol.ts'
-import { el, hasDrafts, icon, textWithSecrets, trackDraft, type IconName } from './dom.ts'
+import { clearDrafts, el, hasDrafts, icon, textWithSecrets, trackDraft, type IconName } from './dom.ts'
 import { renderMarkdown } from './markdown.ts'
 import { askFirst, drawGroups, drawRow, note, section, type Actions } from './rows.ts'
 import { drawSetting } from './setting-page.ts'
-import { profilePage } from './profiles.ts'
+import { profilePage, skillActivationControls } from './profiles.ts'
 import { idOf, searchSettings, settingsGroups, settingsInGroup } from './settings-model.ts'
 import {
   PROVIDER_NAMES,
@@ -22,10 +24,12 @@ import {
   botGroups,
   builtInGroups,
   extensionGroups,
+  findLiveSkill,
   formatSize,
   isScopeVisible,
   memoryFacts,
   nodeRows,
+  profileControlRows,
   scopeGroups,
   searchGroups,
   skillGroups,
@@ -193,8 +197,35 @@ function drawTabs(snap: HubSnapshot): void {
     void draw()
   })
   settingsBtn.setAttribute('aria-pressed', String(showVisibility))
+  const move = (direction: number) => {
+    const bounds = list.getBoundingClientRect()
+    const target = direction > 0
+      ? tabs.find((tab) => tab.getBoundingClientRect().right > bounds.right + 1)
+      : [...tabs].reverse().find((tab) => tab.getBoundingClientRect().left < bounds.left - 1)
+    target?.scrollIntoView({ inline: direction > 0 ? 'start' : 'end', block: 'nearest' })
+    updateEdges()
+  }
+  const previous = iconButton('back', 'Previous providers', () => move(-1))
+  const next = iconButton('next', 'Next providers', () => move(1))
+  const strip = el('div', { className: 'provider-strip' }, previous, list, next)
+  const updateEdges = () => {
+    previous.disabled = list.scrollLeft < 1
+    next.disabled = list.scrollLeft + list.clientWidth >= list.scrollWidth - 1
+    const bounds = list.getBoundingClientRect()
+    for (const tab of tabs) {
+      const rect = tab.getBoundingClientRect()
+      const clipped = rect.left < bounds.left - 1 || rect.right > bounds.right + 1
+      tab.style.visibility = clipped && rect.width <= bounds.width ? 'hidden' : ''
+    }
+  }
+  const fit = () => {
+    strip.classList.toggle('overflowing', list.scrollWidth > strip.clientWidth)
+    tabs[scopes.indexOf(scope)]?.scrollIntoView({ inline: 'nearest', block: 'nearest' })
+    updateEdges()
+  }
+  list.addEventListener('scroll', updateEdges)
   header.replaceChildren(
-    list,
+    strip,
     iconButton('search', 'Search', () => {
       showVisibility = false
       setQuery('')
@@ -202,6 +233,8 @@ function drawTabs(snap: HubSnapshot): void {
     iconButton('refresh', 'Refresh', () => void refresh()),
     settingsBtn
   )
+  fit()
+  window.onresize = fit
 }
 
 function searchInput(value: string, placeholder: string, onInput: (value: string) => void): HTMLInputElement {
@@ -349,7 +382,7 @@ async function drawBot(snap: HubSnapshot, page: Page & { kind: 'bot' }): Promise
         (next) => {
           snapshot = next
           back()
-          say('Moved to ~/.skill-ops/deleted')
+          say('Moved to ' + next.homeDir + '/.skill-ops/deleted')
         },
         (error: unknown) => say(message(error), true)
       )
@@ -471,6 +504,54 @@ async function drawSettingsPage(page: Page & { cli: CliId }): Promise<void> {
 
 let changingProfile = false
 
+function trackPageDrafts(): void {
+  main.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>('input, textarea, select').forEach((box) => {
+    if (box.dataset.noDraft === 'true') return
+    if (!(box instanceof HTMLTextAreaElement && box.readOnly)) trackDraft(box)
+  })
+}
+
+function makeProfileSubmit(
+  input: { cli: SkillProviderId; home: string; shown: string },
+  options: { popOnDone: boolean }
+): (action: ProfileAction) => Promise<boolean> {
+  return async (action) => {
+    if (changingProfile) return false
+    const focus = document.activeElement?.getAttribute('data-key') ?? undefined
+    changingProfile = true
+    say('Applying profile...')
+    main.inert = true
+    header.inert = true
+    try {
+      const next = await orca.plugin.request('profiles.change', { ...input, action }, { timeoutMs: 120_000 })
+      if (action.kind === 'approve-link') {
+        clearDrafts()
+        await update(next, focus)
+        say('Linked file allowed until worker restart')
+        return true
+      }
+      const pop = options.popOnDone || action.kind === 'recover'
+      if (pop) {
+        trail.pop()
+        main.replaceChildren()
+      } else {
+        clearDrafts()
+      }
+      await update(next, pop ? undefined : focus)
+      if (next.writeWarning) say(next.writeWarning, true)
+      else say(action.kind === 'rename' ? 'Renamed' : 'Applied to new sessions')
+      return true
+    } catch (error) {
+      say(message(error), true)
+      return false
+    } finally {
+      main.inert = false
+      header.inert = false
+      changingProfile = false
+    }
+  }
+}
+
 async function drawProfiles(snap: HubSnapshot, page: Extract<Page, { kind: 'profiles' }>): Promise<void> {
   const id = drawId
   const cli = page.provider
@@ -486,38 +567,72 @@ async function drawProfiles(snap: HubSnapshot, page: Extract<Page, { kind: 'prof
   if (page.mode === 'policies' && (!profiles.advanced || !editor?.rules.length)) {
     return main.replaceChildren(note(profiles.advanced ? 'No configurable skills' : 'Switch to Advanced on the provider tab'))
   }
-  const submit = async (action: ProfileAction) => {
-    if (changingProfile) return
-    changingProfile = true
-    say('Applying profile...')
-    main.inert = true
-    header.inert = true
-    try {
-      const next = await orca.plugin.request('profiles.change', { ...input, action }, { timeoutMs: 120_000 })
-      if (action.kind==='approve-link') {
-        main.replaceChildren()
-        update(next)
-        say('Linked file allowed until worker restart')
-        return
-      }
-      if (page.mode) trail.pop()
-      main.replaceChildren()
-      update(next)
-      if (next.writeWarning) say(next.writeWarning, true)
-      else say(action.kind === 'rename' ? 'Renamed' : 'Applied to new sessions')
-    } catch (error) {
-      say(message(error), true)
-    } finally {
-      main.inert = false
-      header.inert = false
-      changingProfile = false
-    }
-  }
+  const filtered = Boolean(page.mode === 'policies' && (page.skill || page.keys?.length))
+  const submit = makeProfileSubmit(input, { popOnDone: Boolean(page.mode) && !filtered })
   const models = () => cli === 'dsh' ? Promise.resolve([]) : orca.plugin.request('settings.suggest', { cli, id: 'model' })
   main.replaceChildren(...profilePage(page, profiles, actions, submit, models, exported, editor))
-  main.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>('input, textarea, select').forEach(box => {
-    if (!(box instanceof HTMLTextAreaElement && box.readOnly)) trackDraft(box)
-  })
+  trackPageDrafts()
+}
+
+async function drawSkill(snap: HubSnapshot, page: Extract<Page, { kind: 'skill' }>, id: number): Promise<void> {
+  const live = findLiveSkill(snap, page.skill)
+  const cli = live.scope !== 'shared' && live.scope !== 'bots' ? live.scope : null
+  const profile = cli ? snap.profiles?.[cli] : undefined
+  const inlineAdvanced = Boolean(cli && profile?.advanced && !profile.error && live.activation?.state !== 'unsupported')
+  const editorInput = inlineAdvanced ? { cli: cli!, home: snap.homeDir, shown: profile!.revision } : null
+  if (main.dataset.skill !== live.id) main.replaceChildren()
+
+  const [{ nodes }, editorResult] = await Promise.all([
+    orca.plugin.request('hub.listSkillFiles', { skillPath: live.path }),
+    editorInput
+      ? orca.plugin
+          .request('profiles.editor', editorInput)
+          .then((editor): { editor?: ProfileEditor; error?: string } => ({ editor }))
+          .catch((error): { editor?: ProfileEditor; error?: string } => ({ error: message(error) }))
+      : Promise.resolve<{ editor?: ProfileEditor; error?: string }>({})
+  ])
+  if (id !== drawId) return
+
+  const groups = skillGroups(snap, live, nodes)
+  main.dataset.skill = live.id
+  if (!inlineAdvanced) {
+    show(groups, 'This skill has no files')
+    return
+  }
+
+  const inline =
+    editorResult.editor && cli && profile && editorInput
+      ? skillActivationControls(
+          cli,
+          profile,
+          editorResult.editor,
+          live,
+          actions,
+          makeProfileSubmit(editorInput, { popOnDone: false })
+        )
+      : null
+
+  const rendered: HTMLElement[] = []
+  if (editorResult.error) rendered.push(el('p', { className: 'runtime-note' }, editorResult.error))
+  if (inline) {
+    rendered.push(...inline.before)
+    const skillIndex = groups.findIndex((g) => g.title === 'Skill')
+    if (skillIndex >= 0) {
+      const skillGroup = groups[skillIndex]
+      rendered.push(section(skillGroup.title, ...inline.rows, ...skillGroup.rows.map((r) => drawRow(r, actions))))
+      rendered.push(...inline.after)
+      for (let i = 0; i < groups.length; i++) {
+        if (i === skillIndex) continue
+        rendered.push(section(groups[i].title, ...groups[i].rows.map((r) => drawRow(r, actions))))
+      }
+    } else {
+      rendered.push(section('Skill', ...inline.rows), ...inline.after, ...drawGroups(groups, '', actions))
+    }
+  } else {
+    rendered.push(...drawGroups(groups, 'This skill has no files', actions))
+  }
+  main.replaceChildren(...rendered)
+  trackPageDrafts()
 }
 
 /** Files and skills are read from disk each time their page is drawn. */
@@ -538,12 +653,8 @@ async function drawPage(snap: HubSnapshot, page: Page): Promise<void> {
         return show(extensionGroups(snap, page.item, page.scope), '')
       case 'folder':
         return show([{ title: 'Files', rows: nodeRows(page.nodes) }], '')
-      case 'skill': {
-        const skillPath = page.skill.path
-        const { nodes } = await orca.plugin.request('hub.listSkillFiles', { skillPath })
-        if (id === drawId) show(skillGroups(snap, page.skill, nodes), 'This skill has no files')
-        return
-      }
+      case 'skill':
+        return await drawSkill(snap, page, id)
       case 'file': {
         const input = page.redact ? { path: page.path, redact: true } : { path: page.path }
         const file = await orca.plugin.request('hub.readFile', input)
@@ -561,7 +672,9 @@ async function drawPage(snap: HubSnapshot, page: Page): Promise<void> {
 async function draw(scrollTop = 0): Promise<void> {
   const id = ++drawId
   if (!snapshot) return
+  window.onresize = null
   const page = trail.at(-1)?.page
+  if (page?.kind !== 'skill') delete main.dataset.skill
   if (page) await drawPage(snapshot, page)
   else if (query !== null) drawSearch(snapshot, query)
   else {
@@ -578,23 +691,8 @@ async function draw(scrollTop = 0): Promise<void> {
       const missing = scopeSnap ? !scopeSnap.exists : false
       if (scope !== 'bots' && scope !== 'shared' && snapshot.profiles?.[scope] && !missing) {
         const profile = snapshot.profiles[scope]!
-        const advanced = !!profile.advanced
         if (profile.error) nodes.push(note(profile.error))
-        else nodes.push(section('',
-          drawRow({
-            icon: 'layers', title: 'Profile', value: profile.active,
-            page: { kind: 'profiles', title: 'Profiles', provider: scope }
-          }, actions),
-          drawRow({
-            icon: 'settings', title: 'Skill mode', value: advanced ? 'Advanced' : 'Simple',
-            control: {
-              kind: 'switch', on: advanced, reason: advanced ? 'Switch to Simple' : 'Switch to Advanced',
-              choices: [{ label: 'Advanced', value: true }, { label: 'Simple', value: false }],
-              change: { kind: 'skill-mode', cli: scope, shown: profile.revision }
-            },
-            page: advanced ? { kind: 'profiles', title: 'Activation rules', mode: 'policies', provider: scope } : undefined
-          }, actions)
-        ))
+        else nodes.push(section('', ...profileControlRows(profile, scope).map((r) => drawRow(r, actions))))
       }
       nodes.push(...drawGroups(scopeGroups(snapshot, scope), missing ? 'Not installed' : 'Nothing here yet', actions))
       if (scopeSnap?.runtimeNote && !missing) {
@@ -685,9 +783,31 @@ const SHOWN_ON_TABS = /^(enabledPlugins|skillOverrides|plugins|mcp_servers|skill
 async function apply(change: Change, value: JsonValue | undefined, saved?: () => void): Promise<boolean> {
   let worked = false
   let warning: string | undefined
-  const focus = change.kind === 'skill-mode' ? main.querySelector('[aria-busy="true"][data-key]')?.getAttribute('data-key') : undefined
+  const focus =
+    change.kind === 'skill-mode'
+      ? main.querySelector('[aria-busy="true"][data-key]')?.getAttribute('data-key')
+      : change.kind === 'profile'
+        ? JSON.stringify([change.kind, change.cli])
+        : undefined
   try {
-    if (change.kind === 'skill-mode') {
+    if (change.kind === 'profile') {
+      if (typeof value !== 'string' || changingProfile) return false
+      changingProfile = true
+      say('Applying profile...')
+      main.inert = header.inert = true
+      try {
+        const input = { home: home(), cli: change.cli, shown: change.shown }
+        const action: ProfileAction = { kind: 'activate', name: value }
+        snapshot = await orca.plugin.request('profiles.change', { ...input, action }, { timeoutMs: 120_000 })
+        warning = snapshot.writeWarning
+        settings.clear()
+        suggestions.clear()
+      } finally {
+        main.inert = header.inert = false
+        changingProfile = false
+      }
+    } else if (change.kind === 'skill-mode') {
+      if (changingProfile) return false
       changingProfile = true
       say('Applying skill mode...')
       main.inert = header.inert = true
@@ -724,7 +844,14 @@ async function apply(change: Change, value: JsonValue | undefined, saved?: () =>
     worked = true
     saved?.()
     if (warning) say(warning, true)
-    else say(change.kind === 'use' && change.target.kind === 'skill' ? 'Saved · applies to new agent sessions' : 'Saved')
+    else
+      say(
+        change.kind === 'profile' || change.kind === 'skill-mode'
+          ? 'Applied to new sessions'
+          : change.kind === 'use' && change.target.kind === 'skill'
+            ? 'Saved · applies to new agent sessions'
+            : 'Saved'
+      )
   } catch (error) {
     say(message(error), true)
   }
@@ -749,7 +876,7 @@ async function openInEditor(path: string): Promise<void> {
   }
 }
 
-function update(next: HubSnapshot): void {
+function update(next: HubSnapshot, focus?: string): Promise<void> {
   const isOtherHome = snapshot !== null && snapshot.homeDir !== next.homeDir
   snapshot = next
   settings.clear()
@@ -764,8 +891,10 @@ function update(next: HubSnapshot): void {
   if (isOtherHome) {
     // Open pages belong to files of the old home folder.
     trail = []
-    void draw()
-  } else if (!hasDrafts()) void redraw()
+    return draw()
+  }
+  if (!hasDrafts()) return redraw(focus)
+  return Promise.resolve()
 }
 
 async function refresh(selectInstalled = false): Promise<void> {
@@ -794,14 +923,17 @@ let lastFocusSync = 0
 window.addEventListener('focus', () => {
   if (changingProfile || Date.now() - lastFocusSync < 3000 || hasDrafts() || trail.at(-1)?.page.kind === 'file') return
   lastFocusSync = Date.now()
-  void orca.plugin.request('hub.snapshot').then(update, () => {})
+  const previous = snapshot
+  void orca.plugin.request('hub.snapshot').then((next) => {
+    if (!changingProfile && snapshot === previous && !hasDrafts()) void update(next)
+  }, () => {})
 })
 
 orca.plugin.on('hub.refreshed', () => {
   if (changingProfile) return
   const previous = snapshot
   void orca.plugin.request('hub.snapshot').then((next) => {
-    if (!changingProfile && snapshot === previous) update(next)
+    if (!changingProfile && snapshot === previous && !hasDrafts()) void update(next)
   }, () => {})
 })
 void start()

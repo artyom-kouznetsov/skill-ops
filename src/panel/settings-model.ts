@@ -190,7 +190,7 @@ export function hiddenParts(value: JsonValue, name: string): { name: string; tex
 
 /** Facts under a setting's editor. */
 export function settingFacts(settings: CliSettings, field: SettingField): Row[] {
-  const file = field.global ? '~/.claude.json' : (settings.file.split(/[\\/]/).pop() ?? '')
+  const file = field.global ? settings.file.replace(/\.claude[\\/]settings\.json$/, '.claude.json') : (settings.file.split(/[\\/]/).pop() ?? '')
   return [
     { title: 'Key', value: idOf(field.path) },
     ...(field.default !== undefined

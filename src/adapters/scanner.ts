@@ -590,17 +590,6 @@ async function scanClaudeScope(
     skillOverrides?: Record<string, string>
   }>(settingsPath)
 
-  // Skills synced from claude.ai are managed there, so they get no `use`.
-  for (const skill of [...customSkills, ...systemSkills]) {
-    const evalRes = await evaluateClaudeSkillActivation(homeDir, {
-      name: skill.name,
-      origin: skill.origin,
-      skillPath: skill.path
-    })
-    skill.activation = evalRes.activation
-    if (skill.origin !== 'cloud-synced') skill.use = evalRes.use ?? 'on'
-  }
-
   const projectSkills: SkillItem[] = []
   for (const ws of workspaces) {
     const found = await scanSkillDirEntries({
@@ -630,14 +619,14 @@ async function scanClaudeScope(
 
   const installedPluginsPath = path.join(rootPath, 'plugins', 'installed_plugins.json')
   const installedPlugins = await safeReadJson<{
-    plugins?: Record<string, { version?: string; scope?: string }[]>
+    plugins?: Record<string, { version?: string; scope?: string; installPath?: string; projectPath?: string }[]>
   }>(installedPluginsPath)
 
   const seenPlugins = new Set<string>()
   if (installedPlugins?.plugins) {
     for (const [pluginKey, entries] of Object.entries(installedPlugins.plugins)) {
       seenPlugins.add(pluginKey)
-      const latest = entries[0]
+      const latest = Array.isArray(entries) ? entries[0] : undefined
       const enabled = settings?.enabledPlugins?.[pluginKey] ?? true
       extensions.push({
         id: `claude:plugin:${pluginKey}`,
@@ -647,6 +636,30 @@ async function scanClaudeScope(
         detail: `v${latest?.version ?? '?'} (${latest?.scope ?? 'user'})`,
         sourcePath: installedPluginsPath
       })
+      if (!enabled || !Array.isArray(entries)) continue
+      const install = entries.find((entry) => {
+        const project = entry?.projectPath
+        return typeof entry?.installPath === 'string' &&
+          (!project || (typeof project === 'string' && workspaces.some((ws) => samePath(ws.path, project))))
+      })
+      if (!install?.installPath || !isInside(path.join(rootPath, 'plugins'), install.installPath)) continue
+      const dirPath = path.join(install.installPath, 'skills')
+      if (!(await readablePath(homeDir, dirPath))) continue
+      const namespace = pluginKey.split('@')[0]
+      const skills = await scanSkillDirEntries({
+        homeDir,
+        dirPath,
+        scope: 'claude',
+        sharedSkillsRoot,
+        forcedOrigin: 'plugin',
+        pluginName: pluginKey,
+        sourceLabel: 'Plugin · ' + namespace
+      })
+      for (const skill of skills) {
+        if (!skill.skillMdPath) continue
+        skill.name = namespace + ':' + path.basename(skill.path)
+        customSkills.push(skill)
+      }
     }
   }
   if (settings?.enabledPlugins) {
@@ -661,6 +674,17 @@ async function scanClaudeScope(
         sourcePath: settingsPath
       })
     }
+  }
+
+  // Skills synced from claude.ai are managed there, so they get no `use`.
+  for (const skill of [...customSkills, ...systemSkills]) {
+    const evalRes = await evaluateClaudeSkillActivation(homeDir, {
+      name: skill.name,
+      origin: skill.origin,
+      skillPath: skill.path
+    })
+    skill.activation = evalRes.activation
+    if (skill.origin !== 'cloud-synced') skill.use = evalRes.use ?? 'on'
   }
 
   const claudeJsonPath = path.join(homeDir, '.claude.json')
@@ -911,9 +935,9 @@ async function scanCodexScope(
   ])
 
   const merged = mergeSkillSources([
-    { label: 'Codex (~/.codex/skills)', items: codexNativeItems },
+    { label: 'Codex (' + path.join(rootPath, 'skills') + ')', items: codexNativeItems },
     { label: 'Built-in (.system)', items: systemDirItems },
-    { label: 'Shared (~/.agents/skills)', items: sharedItems },
+    { label: 'Shared (' + sharedSkillsRoot + ')', items: sharedItems },
     { label: 'Codex plugin', items: pluginItems.map((p) => p.item) }
   ])
 
@@ -1120,11 +1144,11 @@ async function scanAgyScope(
   }
 
   const standardAgyDirs = [
-    { dir: path.join(configDir, 'skills'), label: 'AGY (~/.gemini/config/skills)', idSuffix: 'cfg' },
-    { dir: path.join(rootPath, 'skills'), label: 'AGY (~/.gemini/skills)', idSuffix: 'gem' },
+    { dir: path.join(configDir, 'skills'), label: 'AGY (' + path.join(configDir, 'skills') + ')', idSuffix: 'cfg' },
+    { dir: path.join(rootPath, 'skills'), label: 'AGY (' + path.join(rootPath, 'skills') + ')', idSuffix: 'gem' },
     {
       dir: path.join(rootPath, 'antigravity-cli', 'skills'),
-      label: 'AGY (~/.gemini/antigravity-cli/skills)',
+      label: 'AGY (' + path.join(rootPath, 'antigravity-cli', 'skills') + ')',
       idSuffix: 'cli'
     }
   ]
@@ -1198,7 +1222,7 @@ async function scanAgyScope(
     extraRoots,
     idSuffix: 'shared'
   })
-  userSources.push({ label: 'Shared (~/.agents/skills)', items: sharedAgyItems })
+  userSources.push({ label: 'Shared (' + sharedSkillsRoot + ')', items: sharedAgyItems })
 
   // Scan AGY plugin skills (plugins/*/skills/*) which cannot be individually excluded via skills.json.
   const pluginSkillItems: SkillItem[] = []
@@ -1348,6 +1372,14 @@ async function scanAgyScope(
 
   const configFiles: InstructionItem[] = [
     await inspectInstructionFile({
+      id: 'agy:settings.json',
+      scope: 'agy',
+      title: 'settings.json',
+      category: 'config',
+      filePath: path.join(rootPath, 'antigravity-cli', 'settings.json'),
+      sensitive: true
+    }),
+    await inspectInstructionFile({
       id: 'agy:config.json',
       scope: 'agy',
       title: 'config.json',
@@ -1442,8 +1474,8 @@ async function scanDshScope(
   ])
 
   const merged = mergeSkillSources([
-    { label: 'DeepSeek (~/.dsh/skills)', items: dshNativeItems },
-    { label: 'Shared (~/.agents/skills)', items: sharedItems }
+    { label: 'DeepSeek (' + path.join(rootPath, 'skills') + ')', items: dshNativeItems },
+    { label: 'Shared (' + sharedSkillsRoot + ')', items: sharedItems }
   ])
 
   const customSkills: SkillItem[] = []
@@ -1552,7 +1584,7 @@ async function scanDshScope(
     extensions: [],
     configFiles,
     runtimeNote:
-      'Skill toggles write excludedSkills for tool-skill in ~/.dsh/cordis.patch.yml and apply to new DeepSeek Harness sessions.'
+      'Skill toggles write excludedSkills for tool-skill in ' + dshConfig.homePatchPath + ' and apply to new DeepSeek Harness sessions.'
   }
 }
 

@@ -139,22 +139,80 @@ async function read(home: string, cli: SkillProviderId) {
     if (current(store).append !== undefined) summary.overrides.push({ key: 'instructions:Append', value: 'Append' })
     return { store, text, summary }
   } catch {
-    throw new Error('Cannot read ~/.skill-ops/profiles/' + cli + '.json. Check ~/.skill-ops/backups/profiles.')
+    throw new Error('Cannot read ' + file(home, cli) + '. Check ' + path.join(home, '.skill-ops', 'backups', 'profiles') + '.')
   }
 }
 
-export async function profileSummaries(home: string): Promise<HubSnapshot['profiles']> {
+function skillRuleKey(
+  homeDir: string,
+  cli: SkillProviderId,
+  skillName: string,
+  skillPath: string,
+  targetId: string
+): string {
+  const location = path.relative(homeDir, skillPath).replaceAll('\\', '/')
+  const runtime = cli === 'agy' ? targetId.split('::')[0] + ':' : ''
+  return stableKey('skill:' + runtime + (cli === 'codex' || cli === 'agy' ? location : skillName))
+}
+
+function modeFromSimple(value: JsonValue | undefined): Rule['mode'] {
+  return value === 'name-only'
+    ? 'Name only'
+    : value === false
+      ? 'Disabled'
+      : value === 'user-invocable-only'
+        ? 'Manual'
+        : 'Auto'
+}
+
+function attachRuleKeys(snap: HubSnapshot): void {
+  for (const cli of providers) {
+    const scope = snap.scopes[cli]
+    for (const skill of [...scope.customSkills, ...scope.systemSkills, ...(scope.projectSkills ?? [])]) {
+      for (const target of skill.activation?.targets ?? []) {
+        if (target.state === 'unsupported' || (target.cli && target.cli !== cli)) continue
+        target.ruleKey = skillRuleKey(snap.homeDir, cli, skill.name, target.skillPath ?? skill.path, target.id)
+      }
+    }
+  }
+  const shared = snap.scopes.shared
+  for (const skill of [...shared.customSkills, ...shared.systemSkills, ...(shared.projectSkills ?? [])]) {
+    for (const target of skill.activation?.targets ?? []) {
+      if (target.state === 'unsupported' || !target.cli) continue
+      target.ruleKey = skillRuleKey(snap.homeDir, target.cli, skill.name, target.skillPath ?? skill.path, target.id)
+    }
+  }
+}
+
+export async function profileSummaries(home: string, snap?: HubSnapshot): Promise<HubSnapshot['profiles']> {
+  if (snap) attachRuleKeys(snap)
   const result: HubSnapshot['profiles'] = {}
   for (const cli of providers) {
     try {
-      result[cli] = (await read(home, cli)).summary
+      const { store, summary } = await read(home, cli)
+      if (snap && summary.advanced) {
+        const profile = current(store)
+        const skillModes: Record<string, string> = {}
+        for (const [key, binding] of switches(snap, cli)) {
+          if (!binding.skill) continue
+          const base = (store.base[key] ?? binding).value
+          const inherited: Rule = (store.defaults?.advanced ? store.defaults.rules?.[key] : undefined) ?? {
+            mode: modeFromSimple(base)
+          }
+          const simple = (profile.values[key] ?? store.base[key] ?? binding).value
+          const rule: Rule = profile.rules?.[key] ?? { mode: modeFromSimple(simple) }
+          skillModes[key] = (rule.mode === 'Inherit' ? inherited : rule).mode
+        }
+        summary.skillModes = skillModes
+      }
+      result[cli] = summary
     } catch {
       result[cli] = {
         active: 'Unavailable',
         names: [],
         revision: '',
         overrides: [],
-        error: 'Check ~/.skill-ops/profiles/' + cli + '.json and backups/profiles.'
+        error: 'Check ' + file(home, cli) + ' and ' + path.join(home, '.skill-ops', 'backups', 'profiles') + '.'
       }
     }
   }
@@ -179,9 +237,7 @@ function switches(snap: HubSnapshot, cli: SkillProviderId, target?: Switch): Bin
     for (const target of targets) {
       if (target.state === 'unsupported' || (target.cli && target.cli !== cli)) continue
       const skillPath = target.skillPath ?? skill.path
-      const location = path.relative(snap.homeDir, skillPath).replaceAll('\\', '/')
-      const runtime = cli === 'agy' ? target.id.split('::')[0] + ':' : ''
-      const key = stableKey('skill:' + runtime + (cli === 'codex' || cli === 'agy' ? location : skill.name))
+      const key = skillRuleKey(snap.homeDir, cli, skill.name, skillPath, target.id)
       if (bindings.has(key)) continue
       bindings.set(key, {
         skill: skill.name,
@@ -280,7 +336,7 @@ function nameFor(store: Store, input: string, exclude?: Profile): string {
 }
 
 type Undo = () => Promise<unknown>
-async function transaction<T>(work: (undo: Undo[]) => Promise<T>): Promise<T> {
+async function transaction<T>(home: string, work: (undo: Undo[]) => Promise<T>): Promise<T> {
   const undo: Undo[] = []
   try {
     return await work(undo)
@@ -293,7 +349,7 @@ async function transaction<T>(work: (undo: Undo[]) => Promise<T>): Promise<T> {
         failed = true
       }
     }
-    if (failed) throw new Error('Could not restore all changes. Check the backups in ~/.skill-ops/backups.')
+    if (failed) throw new Error('Could not restore all changes. Check the backups in ' + path.join(home, '.skill-ops', 'backups') + '.')
     throw error
   }
 }
@@ -408,28 +464,10 @@ function environment(snap: HubSnapshot, cli: SkillProviderId, store: Store, file
   const rows = skills.map(([key, binding]) => {
     const base = (store.base[key] ?? binding).value
     const defaultRule = store.defaults?.advanced ? store.defaults.rules?.[key] : undefined
-    const inherited: Rule = defaultRule ?? {
-      mode:
-        base === 'name-only'
-          ? 'Name only'
-          : base === false
-            ? 'Disabled'
-            : base === 'user-invocable-only'
-              ? 'Manual'
-              : 'Auto'
-    }
+    const inherited: Rule = defaultRule ?? { mode: modeFromSimple(base) }
     const profile = current(store)
     const simple = (profile.values[key] ?? store.base[key] ?? binding).value
-    const rule: Rule = profile.rules?.[key] ?? {
-      mode:
-        simple === 'name-only'
-          ? 'Name only'
-          : simple === false
-            ? 'Disabled'
-            : simple === 'user-invocable-only'
-              ? 'Manual'
-              : 'Auto'
-    }
+    const rule: Rule = profile.rules?.[key] ?? { mode: modeFromSimple(simple) }
     const name = binding.skill!
     const location = key
       .slice(6)
@@ -502,7 +540,7 @@ export async function profileEditor(snap: HubSnapshot, cli: SkillProviderId, sho
     stamp,
     baseText: String(hide(global)),
     activationBlock: String(hide(activationBlock(String(store.applied?.[key]?.value ?? '')) ?? '')),
-    unavailable: disk === undefined,
+    unavailable: Boolean(blocked),
     conflict,
     links,
     runtimeFiles: files
@@ -844,7 +882,7 @@ export async function changeProfile(snap: HubSnapshot, cli: SkillProviderId, sho
   store.active = next.name
   store.base = base
   const commit = () =>
-    transaction(async (undo) => {
+    transaction(home, async (undo) => {
       for (const { binding, wanted } of writes) {
         await binding.write(wanted, binding.value)
         undo.push(() => binding.write(binding.value, wanted))
@@ -910,7 +948,7 @@ export async function editWithProfile<T>(
   }
   if (!inputs.length) return edit()
 
-  return transaction(async (undo) => {
+  return transaction(home, async (undo) => {
     const result = await edit()
     let after: HubSnapshot
     const captures = new Map<SkillProviderId, Bindings>()

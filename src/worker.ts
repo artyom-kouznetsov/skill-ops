@@ -279,7 +279,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         visibility: opts.visibility
       })
     )
-    snapshot.profiles = await profileSummaries(homeDir)
+    snapshot.profiles = await profileSummaries(homeDir, snapshot)
     void syncWatchers(snapshot.homeDir, workspaces)
     return cleanJsonValue(snapshot)
   }
@@ -389,8 +389,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       await editWithProfile(dir, target.cli, scan, target, () => saveSwitch(dir, target), snap => { updated = snap })
       orca.log(`Set ${target.cli} ${target.kind} ${target.name} to ${target.value}`)
       if (!updated) return scan()
-      updated.profiles = await profileSummaries(dir)
-      return updated
+      updated.profiles = await profileSummaries(dir, updated)
+      return cleanJsonValue(updated)
     })
   })
 
@@ -475,7 +475,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('bots.deleteLeftover', async ({ home: shownHome, folder }) => {
     await deleteLeftover(await home(shownHome), folder)
-    orca.log(`Moved the leftover bot folder ${folder} to ~/.skill-ops/deleted`)
+    orca.log(`Moved the leftover bot folder ${folder} to ${path.join(shownHome, '.skill-ops', 'deleted')}`)
     return scan()
   })
 
